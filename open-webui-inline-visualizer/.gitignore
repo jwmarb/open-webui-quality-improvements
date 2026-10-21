@@ -1,0 +1,10 @@
+.ref/
+.firecrawl/
+.owui-data/
+__pycache__/
+*.pyc
+tests/artifacts/
+.env
+.env.*
+!.env.example
+*.pem

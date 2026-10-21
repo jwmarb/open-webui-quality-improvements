@@ -1,0 +1,1819 @@
+"""
+title: Subagents
+author: open-webui-subagents
+version: 1.0.0
+required_open_webui_version: 0.12.3
+description: Herdr-style subagents for Open WebUI. `subagent` delegates a self-contained task to a specialised agent (a workspace model marked as a subagent) that runs in the background in its own chat; the caller gets a run id at once and is woken with a briefing when the run reports or finishes. `subagent_tasks` inspects and steers runs (status, result, list, message, interrupt, cancel, view). Replaces the built-in delegate_task.
+"""
+
+# Layout of this file (Open WebUI tools are one file):
+#   1. constants + pure logic (no open_webui import; unit-tested in tests/test_tool_logic.py)
+#   2. viewer HTML
+#   3. Effects: the only code that touches Open WebUI internals (fakes in tests/test_tool_runtime.py)
+#   4. Runtime: lifecycle, ledger, health checks, liveness tick (module-level, one per server process)
+#   5. Tools: the surface the model calls
+#
+# Every Open WebUI internal used here was measured on 0.12.3 — see docs/PROGRESS.md before upgrading.
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import html
+import json
+import re
+import secrets
+import sys
+import time
+import types
+from dataclasses import asdict, dataclass, field
+from typing import Any, Awaitable, Callable, Optional
+
+import logging
+
+from pydantic import BaseModel, Field
+
+log = logging.getLogger("open_webui_subagents")
+
+# ---------------------------------------------------------------------------
+# 1. Constants and pure logic
+# ---------------------------------------------------------------------------
+
+TOOL_ID = "subagents"
+AGENT_PREFIX = "subagent-"
+HEALTHCHECK_AGENT = "healthcheck"
+RUN_ID_RE = re.compile(r"^sub-[0-9a-f]{4}$")
+SHARED_MODULE = "owui_subagents_shared"
+
+NOTICE_COALESCE_SECONDS = 1.2
+BRIEFING_HEADER = "[SUBAGENT BRIEFING]"
+SUBSTANTIAL_ANSWER_CHARS = 400
+MAX_CONTINUATIONS = 3
+MAX_ANSWER_NUDGES = 1
+MAX_WAKE_ATTEMPTS = 3
+WAKE_HANDOFF_SECONDS = 5
+HEALTHCHECK_EXCERPT_CHARS = 12_000
+REVIVAL_WINDOW_SECONDS = 6 * 60
+
+TERMINAL = ("done", "failed", "cancelled")
+LEGAL_TRANSITIONS = {
+    "running": {"done", "failed", "cancelled"},
+    "failed": {"done"},  # bounded late completion only — see transition()
+    "done": set(),
+    "cancelled": set(),
+}
+
+
+def short_name(model_id: str) -> str:
+    return model_id[len(AGENT_PREFIX):] if model_id.startswith(AGENT_PREFIX) else model_id
+
+
+def make_run_id(taken: set[str], rand: Callable[[], str] = lambda: secrets.token_hex(2)) -> str:
+    for _ in range(4096):
+        rid = f"sub-{rand()}"
+        if rid not in taken:
+            return rid
+    raise RuntimeError("run id space exhausted")
+
+
+@dataclass
+class AgentDefinition:
+    model_id: str
+    name: str
+    description: str = ""
+    system_prompt: str = ""
+    callable_by: list[str] = field(default_factory=list)
+    fallback_models: list[str] = field(default_factory=list)
+    tool_ids: list[str] = field(default_factory=list)
+    skill_ids: list[str] = field(default_factory=list)
+    filter_ids: list[str] = field(default_factory=list)
+    base_model_id: str = ""
+
+
+def _str_list(value) -> list[str]:
+    if isinstance(value, str):
+        value = [part for part in value.split(",")]
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(v).strip() for v in value if isinstance(v, (str, int)) and str(v).strip()]
+
+
+def parse_agent_definition(model: dict) -> Optional[AgentDefinition]:
+    """A workspace model is an agent iff meta.subagent.enabled is True. Malformed -> None, never raises."""
+    try:
+        if not isinstance(model, dict):
+            return None
+        meta = model.get("meta") or {}
+        marker = meta.get("subagent") if isinstance(meta, dict) else None
+        if not isinstance(marker, dict) or marker.get("enabled") is not True:
+            return None
+        model_id = str(model.get("id") or "").strip()
+        if not model_id:
+            return None
+        params = model.get("params") or {}
+        return AgentDefinition(
+            model_id=model_id,
+            name=short_name(model_id),
+            description=str(meta.get("description") or ""),
+            system_prompt=str(params.get("system") or "") if isinstance(params, dict) else "",
+            callable_by=[c.lower() for c in _str_list(marker.get("callable_by"))],
+            fallback_models=_str_list(marker.get("fallback_models")),
+            tool_ids=_str_list(meta.get("toolIds")),
+            skill_ids=_str_list(meta.get("skillIds")),
+            filter_ids=_str_list(meta.get("filterIds")),
+            base_model_id=str(model.get("base_model_id") or ""),
+        )
+    except Exception:
+        return None
+
+
+def find_agent(agents: list[AgentDefinition], requested: str) -> Optional[AgentDefinition]:
+    req = (requested or "").strip()
+    for a in agents:
+        if req in (a.model_id, a.name):
+            return a
+    low = req.lower()
+    return next((a for a in agents if low in (a.model_id.lower(), a.name.lower())), None)
+
+
+def lineage_rejection(lineage: list[str], callee: AgentDefinition, *, system: bool = False) -> Optional[str]:
+    """pi's two rules, cycle first. Empty lineage = the human's orchestrator; it may spawn anything."""
+    if callee.name in lineage:
+        chain = " → ".join([*lineage, callee.name])
+        return f'"{callee.name}" is already in this delegation chain ({chain}); an agent may not delegate to itself or an ancestor.'
+    if system or not lineage:
+        return None
+    caller = lineage[-1]
+    allowed = callee.callable_by
+    if "any" in allowed or caller.lower() in allowed:
+        return None
+    who = ", ".join(allowed) if allowed else "the orchestrator only"
+    return f'"{callee.name}" may be called by {who}, not by "{caller}".'
+
+
+def spawnable_agents(agents: list[AgentDefinition], lineage: list[str]) -> list[AgentDefinition]:
+    return [a for a in agents if a.name != HEALTHCHECK_AGENT and lineage_rejection(lineage, a) is None]
+
+
+def fallback_chain(agent: AgentDefinition, requested_model: str = "") -> list[str]:
+    """Explicit model -> singleton. Otherwise the preset itself, then its fallbacks (deduped, first wins)."""
+    requested = (requested_model or "").strip()
+    if requested:
+        return [requested]
+    chain: list[str] = []
+    for ref in [agent.model_id, *agent.fallback_models]:
+        if ref and ref.lower() not in {c.lower() for c in chain}:
+            chain.append(ref)
+    return chain
+
+
+# --- answers ---------------------------------------------------------------
+
+_RESULT_OPEN = "<result>"
+_RESULT_CLOSE = "</result>"
+
+
+def requires_result_block(system_prompt: str | None) -> bool:
+    return bool(system_prompt) and _RESULT_OPEN in system_prompt
+
+
+def has_result_block(text: str) -> bool:
+    i = text.find(_RESULT_OPEN)
+    return i >= 0 and text.find(_RESULT_CLOSE, i + len(_RESULT_OPEN)) >= 0
+
+
+def has_unclosed_result(text: str) -> bool:
+    i = text.rfind(_RESULT_OPEN)
+    return i >= 0 and text.find(_RESULT_CLOSE, i) < 0
+
+
+def visible_text_of(message: dict | None) -> str:
+    """Visible assistant text only. Reasoning never counts: it does not reach the caller."""
+    if not isinstance(message, dict):
+        return ""
+    output = message.get("output")
+    if isinstance(output, list) and output:
+        parts = []
+        for item in output:
+            if isinstance(item, dict) and item.get("type") == "message":
+                for part in item.get("content") or []:
+                    if isinstance(part, dict) and part.get("type") in ("output_text", "text") and part.get("text"):
+                        parts.append(str(part["text"]))
+        if parts:
+            return "\n".join(parts)
+    content = message.get("content")
+    if isinstance(content, list):
+        return "".join(str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text")
+    text = str(content or "")
+    # Open WebUI renders reasoning into content as <details type="reasoning"> blocks.
+    return re.sub(r'<details type="reasoning".*?</details>', "", text, flags=re.S).strip()
+
+
+def qualifies_as_answer(text: str, system_prompt: str | None) -> bool:
+    if not text.strip():
+        return False
+    return has_result_block(text) if requires_result_block(system_prompt) else True
+
+
+def qualifies_as_salvage(text: str, system_prompt: str | None) -> bool:
+    return qualifies_as_answer(text, system_prompt) or len(text.strip()) >= SUBSTANTIAL_ANSWER_CHARS
+
+
+def extract_result_text(text: str) -> str:
+    i = text.find(_RESULT_OPEN)
+    j = text.find(_RESULT_CLOSE, i + len(_RESULT_OPEN)) if i >= 0 else -1
+    return text[i + len(_RESULT_OPEN):j].strip() if i >= 0 and j >= 0 else text.strip()
+
+
+@dataclass
+class RunResult:
+    answered: bool
+    text: str
+    salvaged_from: Optional[str] = None  # None | truncated-answer | earlier-message | done-arguments | non-conforming
+
+
+def extract_run_result(assistant_texts: list[str], report_texts: list[str], system_prompt: str | None,
+                       last_was_truncated: bool = False) -> RunResult:
+    """pi's four-step ladder, newest first: strict answer -> report args -> substantial text -> any text.
+
+    `assistant_texts` are the visible texts of the child's assistant messages, oldest first.
+    `report_texts` are subagent_report payloads (pi's done-call arguments analogue).
+    """
+    texts = [t for t in assistant_texts if t and t.strip()]
+    if texts and qualifies_as_answer(texts[-1], system_prompt):
+        return RunResult(True, texts[-1])
+    # Strict answer in an earlier message (the last one is filler).
+    for t in reversed(texts[:-1]):
+        if qualifies_as_answer(t, system_prompt):
+            return RunResult(True, t, "earlier-message")
+    for r in reversed([r for r in report_texts if r and r.strip()]):
+        if qualifies_as_salvage(r, system_prompt):
+            return RunResult(True, r, "done-arguments")
+    for i, t in enumerate(reversed(texts)):
+        if len(t.strip()) >= SUBSTANTIAL_ANSWER_CHARS:
+            label = "truncated-answer" if (i == 0 and (last_was_truncated or has_unclosed_result(t))) else "earlier-message"
+            return RunResult(True, t, label)
+    if texts:
+        return RunResult(True, texts[-1], "non-conforming")
+    return RunResult(False, "")
+
+
+# --- turn policy -----------------------------------------------------------
+
+def nudge_message(requires_result: bool) -> str:
+    return "\n".join([
+        "You stopped without leaving an answer the orchestrator can read.",
+        "",
+        "Write your complete write-up now as a normal assistant message, inside a single `<result>…</result>` element."
+        if requires_result else "Write your complete answer now as a normal assistant message.",
+        "Reasoning is not visible to the orchestrator, so an answer composed there does not count.",
+    ])
+
+
+def continuation_message(requires_result: bool) -> str:
+    return "\n".join([
+        "Your previous response was truncated before completion: the model reached its output token limit mid-message.",
+        "",
+        "Continue and finish the report. Your visible answer must contain one complete `<result>…</result>` element "
+        "in a single message — if the previous one was cut off, re-emit the whole report inside it."
+        if requires_result else
+        "Continue from exactly where you stopped, without repeating what you have already written.",
+    ])
+
+
+def next_turn(*, text: str, finish_reason: Optional[str], error: Optional[str], system_prompt: str,
+              inbox: list[str], continuations: int, nudges: int) -> tuple[str, Optional[str]]:
+    """Decide what follows a completed child turn. Returns (kind, prompt).
+
+    kind: "inbox" | "continue" | "nudge" | "finish" | "error"
+    """
+    if error:
+        return "error", None
+    if inbox:
+        return "inbox", "\n\n".join(m if m.startswith(BRIEFING_HEADER) else f"Message from the agent that delegated to you:\n{m}"
+                                     for m in inbox)
+    req = requires_result_block(system_prompt)
+    answered = qualifies_as_answer(text, system_prompt)
+    truncated = finish_reason == "length" or (req and has_unclosed_result(text))
+    if truncated and not answered and continuations < MAX_CONTINUATIONS:
+        return "continue", continuation_message(req)
+    if not answered and nudges < MAX_ANSWER_NUDGES:
+        return "nudge", nudge_message(req)
+    return "finish", None
+
+
+# --- run record --------------------------------------------------------------
+
+@dataclass
+class RunRecord:
+    run_id: str
+    agent: str  # short name
+    model_id: str
+    task: str
+    owner_user_id: str
+    parent_chat_id: str
+    parent_message_id: Optional[str]
+    child_chat_id: str
+    lineage: list[str]
+    status: str = "running"
+    started_at: float = 0.0
+    finished_at: Optional[float] = None
+    last_activity_at: float = 0.0
+    fallback_chain: list[str] = field(default_factory=list)
+    model_index: int = 0
+    turns: int = 0
+    continuations: int = 0
+    nudges: int = 0
+    inbox: list[str] = field(default_factory=list)
+    reports: list[dict] = field(default_factory=list)
+    result: Optional[str] = None
+    salvaged_from: Optional[str] = None
+    answered: bool = False
+    error: Optional[str] = None
+    cause: Optional[str] = None
+    health_check_of: Optional[str] = None
+    health_check_run: Optional[str] = None
+    stall_checked: bool = False
+    context: str = ""
+
+    def to_json(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_json(cls, data: dict) -> Optional["RunRecord"]:
+        if not isinstance(data, dict):
+            return None
+        known = {f for f in cls.__dataclass_fields__}
+        try:
+            rec = cls(**{k: v for k, v in data.items() if k in known})
+        except TypeError:
+            return None
+        if not RUN_ID_RE.match(str(rec.run_id)) or rec.status not in LEGAL_TRANSITIONS:
+            return None
+        if not isinstance(rec.health_check_of, (str, type(None))):
+            rec.health_check_of = None
+        return rec
+
+
+def transition(rec: RunRecord, to: str, now: float, *, cause: Optional[str] = None) -> bool:
+    """The only writer of status/finished_at. Returns False (and changes nothing) for illegal moves."""
+    if to not in LEGAL_TRANSITIONS.get(rec.status, set()):
+        return False
+    if rec.status == "failed" and to == "done":
+        if (rec.finished_at or rec.started_at) + REVIVAL_WINDOW_SECONDS < now:
+            return False
+        cause = cause or "late-completion"
+    rec.status = to
+    rec.finished_at = now
+    if cause:
+        rec.cause = cause
+    return True
+
+
+# --- rendering --------------------------------------------------------------
+
+def clip(text: str, limit: int) -> str:
+    text = text or ""
+    if limit > 0 and len(text) > limit:
+        return text[:limit] + f"\n\n[output truncated: {len(text) - limit} more characters — read the full session]"
+    return text
+
+
+def fmt_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    m, s = divmod(seconds, 60)
+    if m < 60:
+        return f"{m}m{s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m"
+
+
+def session_link(rec: RunRecord) -> str:
+    return f"/c/{rec.child_chat_id}"
+
+
+def render_run_block(rec: RunRecord, max_output: int, now: float) -> str:
+    end = rec.finished_at or now
+    head = f"### {rec.run_id} — {rec.agent} — {rec.status}"
+    lines = [head, f"Duration: {fmt_duration(end - rec.started_at)} · Session: {session_link(rec)}"]
+    if rec.cause:
+        lines.append(f"Cause: {rec.cause}")
+    if rec.status == "cancelled":
+        lines.append("Cancelled; its session keeps whatever it produced.")
+    if rec.error:
+        lines.append(f"Error: {rec.error}")
+    if rec.answered and rec.result:
+        if rec.salvaged_from:
+            lines.append(f"[salvaged: {rec.salvaged_from} — not a clean answer; check the session if it matters]")
+        lines.append("")
+        lines.append(clip(extract_result_text(rec.result), max_output))
+    elif rec.status in TERMINAL and rec.status != "cancelled":
+        lines.append("(no final answer in the session)")
+    return "\n".join(lines)
+
+
+def render_report_block(rec: RunRecord, report: dict, max_output: int) -> str:
+    return "\n".join([
+        f"### {rec.run_id} — {rec.agent} — report (still running)",
+        f"Session: {session_link(rec)}",
+        "",
+        clip(str(report.get("message") or ""), max_output),
+        "",
+        f'Reply with subagent_tasks(action="message", ids=["{rec.run_id}"], text=...) if it needs an answer.',
+    ])
+
+
+def render_briefing(blocks: list[str], still_running: list[RunRecord]) -> str:
+    out = [BRIEFING_HEADER,
+           "Subagents you delegated to have reported or finished. Their answers follow; act on them.", ""]
+    out.append("\n\n".join(blocks))
+    if still_running:
+        out += ["", "Still running: " + ", ".join(f"{r.run_id} ({r.agent})" for r in still_running)
+                + " — they will wake you the same way; do not poll."]
+    return "\n".join(out)
+
+
+def build_healthcheck_task(target: RunRecord, trigger: str, transcript_excerpt: str) -> str:
+    trigger_text = (f"The run is stalled: {trigger}" if trigger.startswith("no activity") else
+                    "The run ended, but its session carries no answer the orchestrator can read.")
+    return "\n".join([
+        f"You are diagnosing a delegated subagent run. The target run is {target.run_id} (agent: {target.agent}, status: {target.status}).",
+        "",
+        "The target's original task, verbatim:",
+        "",
+        "```",
+        target.task,
+        "```",
+        "",
+        f"Trigger: {trigger_text}",
+        "",
+        "The end of its session transcript (bounded excerpt; roles in brackets; reasoning omitted):",
+        "",
+        "```",
+        transcript_excerpt,
+        "```",
+        "",
+        "Report exactly these four sections, in a single <result> element:",
+        "1. Target status — still working, stuck, idle, done, failed, or indeterminate.",
+        "2. What happened — the sequence that led to this check, including the trigger and any relevant errors.",
+        "3. Findings/work so far — conclusions and partial output recoverable from the session; \"none recovered\" if there are none.",
+        "4. Recommendation — wait, interrupt with a corrective prompt, cancel, or spawn a fresh subagent carrying the recovered work.",
+    ])
+
+
+def transcript_excerpt(messages: list[dict], limit: int = HEALTHCHECK_EXCERPT_CHARS) -> str:
+    chunks = []
+    for m in messages:
+        role = m.get("role", "?")
+        text = visible_text_of(m) if role == "assistant" else str(m.get("content") or "")
+        calls = [o.get("name") for o in (m.get("output") or []) if isinstance(o, dict) and o.get("type") == "function_call"]
+        if calls:
+            text += f"\n(tool calls: {', '.join(str(c) for c in calls)})"
+        if m.get("error"):
+            text += f"\n(error: {m['error']})"
+        chunks.append(f"[{role}] {text.strip()}")
+    joined = "\n\n".join(chunks)
+    return joined if len(joined) <= limit else "…" + joined[-limit:]
+
+
+def child_prompt(task: str, context: str, agent: AgentDefinition, lineage: list[str], can_delegate: list[str]) -> str:
+    parts = [task.strip()]
+    if context and context.strip():
+        parts += ["", "## Context", context.strip()]
+    parts += ["", "---",
+              f"You are the `{agent.name}` subagent, delegated to by {'the orchestrator' if not lineage else '`' + lineage[-1] + '`'}. "
+              "The task above is self-contained: you cannot see the conversation it came from.",
+              "Your final assistant message is your answer — it is forwarded automatically when you stop. "
+              "Use `subagent_report` only for an interim finding or a question that cannot wait; you keep running after it."]
+    if requires_result_block(agent.system_prompt):
+        parts.append("Put the final answer inside one `<result>…</result>` element; only that reaches the caller.")
+    if can_delegate:
+        parts.append(f"You may delegate with `subagent` to: {', '.join(can_delegate)}. After delegating, end your turn; you will be woken with the answer.")
+    return "\n".join(parts)
+
+
+# --- notice ledger (pure; time is passed in) --------------------------------
+
+@dataclass
+class Notice:
+    run_id: str
+    kind: str  # done | report
+    report_index: int = -1
+
+
+class Ledger:
+    """Per-parent sliding-window coalescing. No timers, no I/O: the runtime asks it what to flush."""
+
+    def __init__(self, window: float = NOTICE_COALESCE_SECONDS):
+        self.window = window
+        self.pending: dict[str, list[Notice]] = {}
+        self.deadline: dict[str, float] = {}
+        self.briefed_done: set[str] = set()
+
+    def enqueue(self, parent_chat_id: str, notice: Notice, now: float) -> float:
+        if notice.kind == "done" and notice.run_id in self.briefed_done:
+            return self.deadline.get(parent_chat_id, now + self.window)
+        queue = self.pending.setdefault(parent_chat_id, [])
+        if not any(n.run_id == notice.run_id and n.kind == notice.kind and n.report_index == notice.report_index for n in queue):
+            queue.append(notice)
+        self.deadline[parent_chat_id] = now + self.window
+        return self.deadline[parent_chat_id]
+
+    def due(self, now: float) -> list[str]:
+        return [p for p, d in self.deadline.items() if d <= now and self.pending.get(p)]
+
+    def take(self, parent_chat_id: str) -> list[Notice]:
+        self.deadline.pop(parent_chat_id, None)
+        notices = self.pending.pop(parent_chat_id, [])
+        return notices
+
+    def mark_briefed(self, run_ids) -> None:
+        """Called by the runtime with the ids whose *terminal* outcome was delivered."""
+        self.briefed_done.update(run_ids)
+
+
+def compose_briefing(notices: list[Notice], runs: dict[str, RunRecord], max_output: int, now: float) -> tuple[Optional[str], list[str], list[Notice]]:
+    """Returns (briefing or None, run ids mentioned, notices to hold back).
+
+    A target whose health check is still running is held back; a finished health check releases its
+    target in the same briefing (pi's release invariant).
+    """
+    blocks, mentioned, held = [], [], []
+    seen_done: set[str] = set()
+    for n in notices:
+        rec = runs.get(n.run_id)
+        if rec is None:
+            continue
+        if n.kind == "report":
+            if 0 <= n.report_index < len(rec.reports):
+                blocks.append(render_report_block(rec, rec.reports[n.report_index], max_output))
+                mentioned.append(rec.run_id)
+            continue
+        if rec.run_id in seen_done:
+            continue
+        hc = runs.get(rec.health_check_run) if rec.health_check_run else None
+        if hc is not None and hc.status == "running":
+            held.append(n)
+            continue
+        seen_done.add(rec.run_id)
+        if rec.health_check_of:
+            target = runs.get(rec.health_check_of)
+            blocks.append(f"Health check {rec.run_id} on {rec.health_check_of}:\n" + render_run_block(rec, max_output, now))
+            if target is not None and target.run_id not in seen_done and target.status in TERMINAL:
+                seen_done.add(target.run_id)
+                blocks.append(render_run_block(target, max_output, now))
+                mentioned.append(target.run_id)
+            elif target is not None and target.status == "running":
+                blocks.append(f"(target {target.run_id} is still running; you will be briefed when it finishes)")
+        else:
+            blocks.append(render_run_block(rec, max_output, now))
+        mentioned.append(rec.run_id)
+    if not blocks:
+        return None, [], held
+    parent = next((runs[m].parent_chat_id for m in mentioned if m in runs), None)
+    still = [r for r in runs.values() if r.status == "running" and r.parent_chat_id == parent and r.run_id not in mentioned]
+    return render_briefing(blocks, still), mentioned, held
+
+
+# ---------------------------------------------------------------------------
+# 2. Viewer
+# ---------------------------------------------------------------------------
+
+def _row_json(rec: RunRecord, now: float, preview_chars: int = 600) -> dict:
+    last_report = rec.reports[-1]["message"] if rec.reports else ""
+    return {
+        "run_id": rec.run_id, "agent": rec.agent, "status": rec.status, "child": rec.child_chat_id,
+        "started_at": rec.started_at, "finished_at": rec.finished_at,
+        "elapsed": fmt_duration((rec.finished_at or now) - rec.started_at),
+        "report": clip(str(last_report), preview_chars),
+        "preview": clip(extract_result_text(rec.result or ""), preview_chars) if rec.result else "",
+        "salvaged": rec.salvaged_from or "", "task": clip(rec.task, 200),
+    }
+
+
+_VIEWER_CSS = """
+:root{--bg:#fff;--fg:#1f2328;--mut:#656d76;--bd:#d0d7de;--card:#f6f8fa;--run:#0969da;--ok:#1a7f37;--bad:#cf222e;--warn:#9a6700}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--mut:#9198a1;--bd:#30363d;--card:#161b22;--run:#4493f8;--ok:#3fb950;--bad:#f85149;--warn:#d29922}}
+html[data-theme=dark]{--bg:#0d1117;--fg:#e6edf3;--mut:#9198a1;--bd:#30363d;--card:#161b22;--run:#4493f8;--ok:#3fb950;--bad:#f85149;--warn:#d29922}
+html[data-theme=light]{--bg:#fff;--fg:#1f2328;--mut:#656d76;--bd:#d0d7de;--card:#f6f8fa;--run:#0969da;--ok:#1a7f37;--bad:#cf222e;--warn:#9a6700}
+*{box-sizing:border-box}body{margin:0;font:13px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--fg);background:transparent}
+.sa{border:1px solid var(--bd);border-radius:10px;overflow:hidden;background:var(--bg)}
+.sa h1{font-size:12px;font-weight:600;margin:0;padding:8px 12px;border-bottom:1px solid var(--bd);background:var(--card);display:flex;justify-content:space-between;gap:8px}
+.sa h1 span{color:var(--mut);font-weight:400}
+.row{padding:8px 12px;border-bottom:1px solid var(--bd)}.row:last-child{border-bottom:0}
+.top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.id{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--mut);font-size:12px}
+.agent{font-weight:600}
+.pill{font-size:11px;padding:1px 8px;border-radius:999px;border:1px solid currentColor}
+.running{color:var(--run)}.done{color:var(--ok)}.failed{color:var(--bad)}.cancelled{color:var(--warn)}
+.el{color:var(--mut);font-size:12px}
+.open{margin-left:auto;color:var(--run);text-decoration:none;font-size:12px;border:1px solid var(--bd);border-radius:6px;padding:2px 8px}
+.open:hover{background:var(--card)}
+.task,.rep,.pre{margin-top:4px;color:var(--mut);white-space:pre-wrap;word-break:break-word;max-height:7.5em;overflow:auto}
+.rep::before{content:"report: ";font-weight:600}.pre{color:var(--fg)}
+.salv{font-size:11px;color:var(--warn)}
+.hint{padding:6px 12px;font-size:11px;color:var(--mut);border-top:1px solid var(--bd);background:var(--card)}
+"""
+
+_VIEWER_JS = r"""
+(function(){
+  var data = JSON.parse(document.getElementById('sa-data').textContent);
+  var root = document.getElementById('sa-rows');
+  var live = false;
+  function el(tag, cls, text){var e=document.createElement(tag); if(cls) e.className=cls; if(text!=null) e.textContent=text; return e;}
+  function fmt(s){s=Math.max(0,Math.floor(s)); if(s<60) return s+'s'; var m=Math.floor(s/60); s=s%60; if(m<60) return m+'m'+(s<10?'0':'')+s+'s'; var h=Math.floor(m/60); m=m%60; return h+'h'+(m<10?'0':'')+m+'m';}
+  function render(){
+    root.textContent='';
+    data.runs.forEach(function(r){
+      var row=el('div','row'); var top=el('div','top');
+      top.appendChild(el('span','id',r.run_id)); top.appendChild(el('span','agent',r.agent));
+      top.appendChild(el('span','pill '+r.status,r.status));
+      var end = r.finished_at || (Date.now()/1000);
+      top.appendChild(el('span','el',fmt(end - r.started_at)));
+      if(r.salvaged) top.appendChild(el('span','salv','salvaged: '+r.salvaged));
+      var a=el('a','open','Open session ↗'); a.href='/c/'+encodeURIComponent(r.child); a.target='_blank'; a.rel='noopener';
+      a.addEventListener('click',function(ev){ if(openInApp(a.getAttribute('href'))) ev.preventDefault(); });
+      top.appendChild(a); row.appendChild(top);
+      row.appendChild(el('div','task',r.task));
+      if(r.report) row.appendChild(el('div','rep',r.report));
+      if(r.preview) row.appendChild(el('div','pre',r.preview));
+      root.appendChild(row);
+    });
+    var running = data.runs.filter(function(r){return r.status==='running';}).length;
+    var note = live ? '' : (running ? ' · as of '+new Date(data.at*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})+' (not live)' : '');
+    document.getElementById('sa-count').textContent = data.runs.length+' run'+(data.runs.length===1?'':'s')+(running? ' · '+running+' running':'')+note;
+    var hint = document.getElementById('sa-hint');
+    hint.style.display = (!live && running) ? '' : 'none';
+    height();
+  }
+  // Open WebUI's embed sandbox has allow-popups but not allow-top-navigation, so target=_top is blocked.
+  // With same-origin enabled, navigate the app itself (an anchor clicked in the top document is a
+  // top-initiated navigation, so SvelteKit routes it in place); otherwise the link opens a new tab.
+  function openInApp(href){
+    try{
+      var d = window.top.document; var x = d.createElement('a'); x.href = href; x.style.display='none';
+      d.body.appendChild(x); x.click(); x.remove(); return true;
+    }catch(e){ return false; }
+  }
+  function height(){ try{ parent.postMessage({type:'iframe:height', height: Math.ceil(document.body.getBoundingClientRect().height)+4}, '*'); }catch(e){} }
+  function token(){ try{ return window.parent.localStorage.getItem('token'); }catch(e){ return null; } }
+  function theme(){ try{ var t=window.parent.localStorage.getItem('theme'); if(t==='dark'||t==='oled-dark'||t==='her') document.documentElement.dataset.theme='dark'; else if(t==='light') document.documentElement.dataset.theme='light'; }catch(e){} }
+  async function refresh(){
+    var tok = token(); if(!tok) return 'stop';   // opaque frame: snapshot only
+    live = true;
+    var h = {headers:{Authorization:'Bearer '+tok}};
+    var res = await fetch('/api/v1/chats/'+encodeURIComponent(data.parent), h);
+    if(res.status===401||res.status===403||res.status===404) return 'stop';
+    if(!res.ok) return true;
+    var parentChat = await res.json(); var idx = ((parentChat.meta||{}).subagent_runs)||{};
+    var known = {}; data.runs.forEach(function(r){known[r.run_id]=r;});
+    var ids = data.scope ? data.scope : Object.keys(idx);
+    var next = [];
+    for (var i=0;i<ids.length;i++){
+      var id = ids[i]; var child = idx[id] || (known[id]&&known[id].child); if(!child) continue;
+      if(known[id] && known[id].status!=='running' && known[id].fetched){ next.push(known[id]); continue; }  // terminal: cached
+      try{
+        var c = await fetch('/api/v1/chats/'+encodeURIComponent(child), h); if(!c.ok){ if(known[id]) next.push(known[id]); continue; }
+        var cj = await c.json(); var run = ((cj.meta||{}).subagent_run)||{};
+        var rep = (run.reports||[]); var res2 = run.result||'';
+        var m = res2.indexOf('<result>'), n = m>=0 ? res2.indexOf('</result>', m) : -1;
+        if(m>=0 && n>=0) res2 = res2.slice(m+8, n).trim();
+        next.push({run_id:id, agent:run.agent||'?', status:run.status||'?', child:child, started_at:run.started_at||0,
+          finished_at:run.finished_at||null, report: rep.length? String(rep[rep.length-1].message||'').slice(0,600):'',
+          preview: String(res2).slice(0,600), salvaged: run.salvaged_from||'', task: String(run.task||'').slice(0,200), fetched: true});
+      }catch(e){ if(known[id]) next.push(known[id]); }
+    }
+    if(next.length) { data.runs = next; render(); }
+    return next.some(function(r){return r.status==='running';});
+  }
+  live = !!token(); theme(); render();
+  var timer = setInterval(async function(){
+    var again = true; try{ again = await refresh(); }catch(e){}
+    render();
+    if(again==='stop' || !data.runs.some(function(r){return r.status==='running';})) clearInterval(timer);
+  }, Math.max(1000, data.refresh*1000));
+  window.addEventListener('resize', height);
+})();
+"""
+
+
+def render_viewer_html(runs: list[RunRecord], parent_chat_id: str, now: float, *, refresh_seconds: int = 3,
+                       scope: Optional[list[str]] = None, title: str = "Subagents") -> str:
+    payload = {"parent": parent_chat_id, "refresh": refresh_seconds, "scope": scope, "at": now,
+               "runs": [_row_json(r, now) for r in runs]}
+    # JSON inside <script type=application/json>: escape "<" so no stored text can close the tag.
+    data = json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    noscript_rows = "".join(
+        f'<div class="row"><div class="top"><span class="id">{html.escape(r.run_id)}</span>'
+        f'<span class="agent">{html.escape(r.agent)}</span><span class="pill {html.escape(r.status)}">{html.escape(r.status)}</span>'
+        f'<a class="open" href="/c/{html.escape(r.child_chat_id)}" target="_blank" rel="noopener">Open session ↗</a></div></div>'
+        for r in runs)
+    return (
+        "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+        f"<style>{_VIEWER_CSS}</style></head><body>"
+        f"<div class=sa><h1>{html.escape(title)} <span id=sa-count></span></h1><div id=sa-rows>{noscript_rows}</div>"
+        "<div id=sa-hint class=hint style='display:none'>Snapshot from when it was shown — you are woken with a briefing when runs finish. "
+        "For a live panel enable Settings → Interface → <em>iframe Sandbox Allow Same Origin</em>, or ask for <code>subagent_tasks view</code>.</div></div>"
+        f"<script type='application/json' id='sa-data'>{data}</script>"
+        f"<script>{_VIEWER_JS}</script></body></html>"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Effects — the only Open WebUI-touching code
+# ---------------------------------------------------------------------------
+
+class OpenWebUIEffects:
+    """Thin adapters over Open WebUI 0.12.3 internals. Each was measured; see docs/PROGRESS.md."""
+
+    def __init__(self, request):
+        self.request = request  # a live request, used for app/redis and to build internal requests
+
+    @property
+    def redis(self):
+        return self.request.app.state.redis
+
+    async def load_agents(self) -> list[AgentDefinition]:
+        from open_webui.models.models import Models
+        out = []
+        for m in await Models.get_all_models():
+            if not getattr(m, "is_active", True):
+                continue
+            data = {"id": m.id, "base_model_id": m.base_model_id,
+                    "meta": m.meta.model_dump() if hasattr(m.meta, "model_dump") else dict(m.meta or {}),
+                    "params": m.params.model_dump() if hasattr(m.params, "model_dump") else dict(m.params or {})}
+            a = parse_agent_definition(data)
+            if a:
+                out.append(a)
+        return out
+
+    async def running_child_chats(self) -> list:
+        """Every internal subagent chat whose persisted run says `running` (one query; used after a restart)."""
+        from open_webui.internal.db import get_async_db_context
+        from open_webui.models.chats import Chat, ChatModel
+        from sqlalchemy import select
+        async with get_async_db_context() as session:
+            rows = await session.execute(select(Chat).where(
+                Chat.meta["internal"].as_boolean().is_(True),
+                Chat.meta["type"].as_string() == "subagent",
+                Chat.meta["subagent_run"]["status"].as_string() == "running"))
+            return [ChatModel.model_validate(c) for c in rows.scalars().all()]
+
+    async def get_chat(self, chat_id: str):
+        from open_webui.models.chats import Chats
+        return await Chats.get_chat_by_id(chat_id)
+
+    async def update_chat_meta(self, chat_id: str, mutate: Callable[[dict], None]) -> bool:
+        from open_webui.models.chats import Chats
+        async with Chats._chat_transaction(chat_id) as (_, chat):
+            if chat is None:
+                return False
+            meta = copy.deepcopy(chat.meta or {})  # new object: SQLAlchemy only writes reassigned JSON
+            mutate(meta)
+            chat.meta = meta
+        return True
+
+    async def create_child_chat(self, rec: RunRecord, prompt: str, model_id: str) -> tuple[str, str]:
+        from open_webui.models.chats import ChatForm, Chats
+        um, am = _uuid(), _uuid()
+        now = int(time.time())
+        user_msg = {"id": um, "parentId": None, "childrenIds": [am], "role": "user", "content": prompt,
+                    "timestamp": now, "models": [model_id]}
+        asst_msg = {"id": am, "parentId": um, "childrenIds": [], "role": "assistant", "content": "", "done": False,
+                    "model": model_id, "timestamp": now}
+        chat = await Chats.insert_new_chat(rec.child_chat_id, rec.owner_user_id, ChatForm(chat={
+            "id": rec.child_chat_id, "title": f"Subagent {rec.agent} ({rec.run_id}): {rec.task[:60]}",
+            "models": [model_id], "history": {"currentId": am, "messages": {um: user_msg, am: asst_msg}},
+            "messages": [{"role": "user", "content": prompt}]}),
+            internal_meta={"internal": True, "type": "subagent", "parent_chat_id": rec.parent_chat_id,
+                           "parent_message_id": rec.parent_message_id, "delegation_id": rec.run_id,
+                           "mode": "background", "subagent_run": rec.to_json()})
+        if not chat:
+            raise RuntimeError("Open WebUI refused to create the subagent chat")
+        return um, am
+
+    async def append_turn(self, child_chat_id: str, prompt: str, model_id: str) -> tuple[str, str, list[dict]]:
+        """Append a user + empty assistant message after the current leaf; return ids and the message list."""
+        from open_webui.models.chats import Chats
+        from open_webui.models.chat_messages import ChatMessages
+        from open_webui.utils.misc import get_message_list
+        um, am = _uuid(), _uuid()
+        now = int(time.time())
+        async with Chats._chat_transaction(child_chat_id) as (_, chat):
+            if chat is None:
+                raise RuntimeError("subagent chat no longer exists")
+            data = copy.deepcopy(chat.chat or {})
+            hist = data.setdefault("history", {})
+            msgs = hist.setdefault("messages", {})
+            leaf = hist.get("currentId")
+            user_msg = {"id": um, "parentId": leaf, "childrenIds": [am], "role": "user", "content": prompt,
+                        "timestamp": now, "models": [model_id]}
+            asst_msg = {"id": am, "parentId": um, "childrenIds": [], "role": "assistant", "content": "",
+                        "done": False, "model": model_id, "timestamp": now}
+            if leaf in msgs:
+                msgs[leaf].setdefault("childrenIds", []).append(um)
+            msgs[um], msgs[am] = user_msg, asst_msg
+            hist["currentId"] = am
+            chat.chat = data
+            chat.updated_at = now
+            history_list = get_message_list(msgs, um)
+        user_id = chat.user_id
+        await ChatMessages.upsert_message(um, child_chat_id, user_id, user_msg)
+        await ChatMessages.upsert_message(am, child_chat_id, user_id, asst_msg)
+        return um, am, history_list
+
+    async def retarget_turn(self, child_chat_id: str, assistant_id: str, model_id: str) -> None:
+        """Reset an errored assistant message so the same turn can be retried on a fallback model."""
+        from open_webui.models.chats import Chats
+        await Chats.upsert_message_to_chat_by_id_and_message_id(
+            child_chat_id, assistant_id, {"content": "", "output": [], "error": None, "done": False, "model": model_id})
+
+    async def run_turn(self, rec: RunRecord, model_id: str, user_id_msg: str, assistant_id: str,
+                       messages: list[dict], tool_ids: list[str], skill_ids: list[str], filter_ids: list[str],
+                       max_iterations: int, system_prompt: str = "") -> dict:
+        """One child completion through Open WebUI's own pipeline; awaits the turn (measured)."""
+        from open_webui.models.chats import Chats
+        from open_webui.models.users import Users
+        from open_webui.utils.subagents import _build_request
+        user = await Users.get_user_by_id(rec.owner_user_id)
+        if user is None:
+            raise RuntimeError("subagent owner no longer exists")
+        req = await _build_request(self.request, rec.owner_user_id, internal=True)
+        req.state.max_tool_call_iterations = max_iterations
+        req.state.chat_context = {}
+        last_user = next((m for m in reversed(messages) if m.get("role") == "user"), {"content": ""})
+        form = {
+            "model": model_id, "params": {}, "stream": True, "chat_id": rec.child_chat_id, "id": assistant_id,
+            "parent_id": user_id_msg, "user_message": {"id": user_id_msg, "role": "user", "content": last_user.get("content", "")},
+            # Assistant turns are replayed as their visible text: reasoning is not resent to the model.
+            "messages": ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [
+                {"role": m["role"], "content": visible_text_of(m) if m["role"] == "assistant" else (m.get("content") or "")}
+                for m in messages if m.get("role") in ("user", "assistant")],
+            "session_id": f"subagent:{rec.child_chat_id}", "background_tasks": {},
+            "tool_ids": tool_ids, "skill_ids": skill_ids, "filter_ids": filter_ids,
+            "features": {}, "files": [], "variables": {},
+        }
+        await self.request.app.state.CHAT_COMPLETION_HANDLER(req, form, user=user)
+        msg = await Chats.get_message_by_id_and_message_id(rec.child_chat_id, assistant_id) or {}
+        err = msg.get("error")
+        if isinstance(err, dict):
+            err = err.get("content") or json.dumps(err)
+        return {"text": visible_text_of(msg), "error": err or None,
+                "finish_reason": msg.get("finish_reason") or take_finish_reason(rec.child_chat_id, assistant_id)}
+
+    async def child_messages(self, child_chat_id: str) -> list[dict]:
+        from open_webui.utils.misc import get_message_list
+        chat = await self.get_chat(child_chat_id)
+        if not chat:
+            return []
+        hist = (chat.chat or {}).get("history") or {}
+        return get_message_list(hist.get("messages") or {}, hist.get("currentId")) or []
+
+    async def start_task(self, child_chat_id: str, coro: Awaitable) -> asyncio.Task:
+        from open_webui.tasks import create_task
+        _, task = await create_task(self.redis, coro, id=child_chat_id)
+        return task
+
+    async def stop_child(self, child_chat_id: str) -> None:
+        from open_webui.tasks import stop_item_tasks
+        await stop_item_tasks(self.redis, child_chat_id)
+
+    async def is_active(self, chat_id: str) -> bool:
+        from open_webui.tasks import has_active_tasks
+        return await has_active_tasks(self.redis, chat_id)
+
+    async def post_parent_briefing(self, rec_owner: str, parent_chat_id: str, content: str, run_ids: list[str],
+                                   child_ids: list[str], model_id: str) -> bool:
+        """Mirror the built-in's pending-message transaction; returns True when the parent is busy (pending)."""
+        from open_webui.models.chats import Chats
+        from open_webui.models.chat_messages import ChatMessages
+        from open_webui.utils.misc import get_message_list
+        mid = _uuid()
+        meta = {"internal": True, "type": "subagent", "source": TOOL_ID}
+        if len(run_ids) == 1:
+            meta["delegation_id"] = run_ids[0]
+        else:
+            meta["delegation_ids"] = run_ids
+        if len(child_ids) == 1:
+            meta["subagent_chat_id"] = child_ids[0]
+        else:
+            meta["subagent_chat_ids"] = child_ids
+        busy = await self.is_active(parent_chat_id)
+        if busy:
+            meta["status"] = "pending"
+        async with Chats._chat_transaction(parent_chat_id) as (_, parent):
+            if parent is None or parent.user_id != rec_owner:
+                return False
+            data = copy.deepcopy(parent.chat or {})
+            hist = data.setdefault("history", {})
+            msgs = hist.setdefault("messages", {})
+            leaf = hist.get("currentId")
+            # Attach after the latest finished assistant on the current branch (the built-in's rule).
+            branch = get_message_list(msgs, leaf) if leaf in msgs else []
+            done = [m for m in branch if m.get("role") == "assistant" and m.get("done") is not False]
+            pid = done[-1]["id"] if done else leaf
+            if not model_id:
+                model_id = (done[-1].get("model") if done else None) or (data.get("models") or [""])[0]
+            msg = {"id": mid, "parentId": pid, "childrenIds": [], "role": "user", "content": content,
+                   "model": model_id, "meta": meta, "timestamp": int(time.time())}
+            msgs[mid] = msg
+            if pid in msgs:
+                msgs[pid].setdefault("childrenIds", []).append(mid)
+            parent.chat = data
+            parent.updated_at = int(time.time())
+        await ChatMessages.upsert_message(message_id=mid, chat_id=parent_chat_id, user_id=rec_owner, data=msg)
+        if busy:
+            try:
+                from open_webui.socket.main import sio
+                await sio.emit("events", {"chat_id": parent_chat_id, "message_id": mid, "data": {"type": "chat:reload"}},
+                               room=f"user:{rec_owner}")
+            except Exception:
+                pass
+        return busy
+
+    async def wake_parent(self, owner: str, parent_chat_id: str, snapshot: dict) -> None:
+        from open_webui.utils.subagents import process_pending_internal_messages
+        if await self.is_active(parent_chat_id):
+            return  # Open WebUI's post-completion hook drains pending messages when the turn ends
+        await process_pending_internal_messages(self.request, parent_chat_id, owner, snapshot)
+
+
+def _uuid() -> str:
+    import uuid
+    return str(uuid.uuid4())
+
+
+def shared_registry() -> types.ModuleType:
+    mod = sys.modules.get(SHARED_MODULE)
+    if mod is None:
+        mod = types.ModuleType(SHARED_MODULE)
+        sys.modules[SHARED_MODULE] = mod
+    if not hasattr(mod, "finish_reasons"):
+        mod.finish_reasons = {}
+    return mod
+
+
+def take_finish_reason(chat_id: str, message_id: str) -> Optional[str]:
+    entry = shared_registry().finish_reasons.pop((chat_id, message_id), None)
+    return entry[0] if entry else None
+
+
+# ---------------------------------------------------------------------------
+# 4. Runtime
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Limits:
+    max_concurrent: int = 20
+    max_iterations: int = 30
+    max_turns: int = 12
+    max_output: int = 30_000
+    liveness_seconds: int = 60
+    stall_seconds: int = 600
+    interrupt_timeout_seconds: int = 30
+    panel_refresh_seconds: int = 3
+    health_checks: bool = True
+
+
+class Runtime:
+    """One per server process (see _runtime()). The child chat meta is authoritative;
+    these maps are a cache plus process-local control state (tasks, timers, the ledger)."""
+
+    VERSION = ""  # set below from the class body; see _runtime()
+
+    def __init__(self, clock: Callable[[], float] = time.time):
+        self.clock = clock
+        self.runs: dict[str, RunRecord] = {}
+        self.tasks: dict[str, asyncio.Task] = {}
+        self.effects: dict[str, Any] = {}       # run_id -> effects bound to a live request
+        self.snapshots: dict[str, dict] = {}    # parent_chat_id -> wake context
+        self.ledger = Ledger()
+        self.locks: dict[str, asyncio.Lock] = {}
+        self.flush_tasks: dict[str, asyncio.Task] = {}
+        self.liveness_task: Optional[asyncio.Task] = None
+        self.ticking = False
+        self.limits = Limits()
+        self.hc_in_flight: set[str] = set()
+        self.swept = False
+        self.wakeups: dict[str, asyncio.Event] = {}
+        self.wake_failures: dict[str, int] = {}
+        self.pending_wakes: dict[str, tuple[str, float, Any]] = {}  # parent -> (owner, due, effects)
+        self.launching: set[str] = set()   # spawned, task not yet registered: never an orphan
+
+    def lock(self, key: str) -> asyncio.Lock:
+        return self.locks.setdefault(key, asyncio.Lock())
+
+    # --- persistence ----------------------------------------------------
+
+    async def save(self, rec: RunRecord, fx) -> None:
+        rec_json = rec.to_json()
+
+        def mutate(meta: dict) -> None:
+            meta["subagent_run"] = rec_json
+        try:
+            await fx.update_chat_meta(rec.child_chat_id, mutate)
+        except Exception:
+            log.exception("subagents: saving run %s failed (in-memory record still drives it)", rec.run_id)
+
+    async def index(self, rec: RunRecord, fx) -> None:
+        def mutate(meta: dict) -> None:
+            idx = meta.get("subagent_runs") if isinstance(meta.get("subagent_runs"), dict) else {}
+            idx[rec.run_id] = rec.child_chat_id
+            meta["subagent_runs"] = idx
+        await fx.update_chat_meta(rec.parent_chat_id, mutate)
+
+    async def load_parent_runs(self, parent_chat_id: str, user_id: str, fx) -> list[RunRecord]:
+        """Runs indexed by this parent chat. Rehydrates from child chats (after a restart)."""
+        chat = await fx.get_chat(parent_chat_id)
+        if chat is None or chat.user_id != user_id:
+            return []
+        idx = (chat.meta or {}).get("subagent_runs") or {}
+        out = []
+        for run_id, child_id in idx.items() if isinstance(idx, dict) else []:
+            rec = self.runs.get(run_id)
+            if rec is None:
+                child = await fx.get_chat(child_id)
+                if child is None or child.user_id != user_id:
+                    continue
+                rec = RunRecord.from_json((child.meta or {}).get("subagent_run") or {})
+                if rec is None or rec.parent_chat_id != parent_chat_id:
+                    continue
+                self.runs[rec.run_id] = rec
+            if rec.owner_user_id == user_id and rec.parent_chat_id == parent_chat_id:
+                out.append(rec)
+        return sorted(out, key=lambda r: r.started_at)
+
+    async def lineage_of(self, chat_id: str, fx) -> tuple[list[str], Optional[RunRecord]]:
+        """The calling chat's ancestry, read from its own persisted run — never from model arguments."""
+        if not chat_id:
+            return [], None
+        mine = next((r for r in self.runs.values() if r.child_chat_id == chat_id), None)
+        if mine is None:
+            chat = await fx.get_chat(chat_id)
+            meta = (chat.meta or {}) if chat else {}
+            if meta.get("internal") is True and meta.get("type") == "subagent":
+                mine = RunRecord.from_json(meta.get("subagent_run") or {})
+                # A fork or an import copies meta verbatim. Only the chat a run was created in, owned by the
+                # run's owner, *is* that run.
+                if mine is not None and (mine.child_chat_id != chat_id or mine.owner_user_id != chat.user_id):
+                    mine = None
+        if mine is None:
+            return [], None
+        return [*mine.lineage, mine.agent], mine
+
+    # --- spawn ----------------------------------------------------------
+
+    async def spawn(self, fx, *, agent_name: str, task: str, context: str, model: str, user: dict,
+                    parent_chat_id: str, parent_message_id: Optional[str], snapshot: dict,
+                    system_origin: Optional[str] = None) -> tuple[Optional[RunRecord], str]:
+        if not task or not task.strip():
+            return None, "task must not be empty — and it must be self-contained: the subagent sees no conversation."
+        if not parent_chat_id or not user.get("id"):
+            return None, "a saved chat and a signed-in user are required."
+        if parent_chat_id.startswith("local:") or parent_chat_id.startswith("channel:"):
+            return None, "subagents need a saved chat (not a temporary chat or channel)."
+        agents = await fx.load_agents()
+        lineage, caller_run = await self.lineage_of(parent_chat_id, fx)
+        agent = find_agent(agents, agent_name)
+        if agent is None:
+            names = ", ".join(a.name for a in spawnable_agents(agents, lineage)) or "(none — run install.py)"
+            return None, f'Unknown agent "{agent_name}". Available agents: {names}.'
+        if agent.name == HEALTHCHECK_AGENT and system_origin is None:
+            return None, "the healthcheck agent is spawned automatically; it cannot be delegated to by hand."
+        refusal = lineage_rejection(lineage, agent, system=system_origin is not None)
+        if refusal:
+            names = ", ".join(a.name for a in spawnable_agents(agents, lineage)) or "none"
+            return None, f"{refusal} Agents you may call: {names}."
+        chain = fallback_chain(agent, model)
+        running = sum(1 for r in self.runs.values() if r.status == "running" and r.run_id in self.tasks)
+        if self.limits.max_concurrent != -1 and running >= self.limits.max_concurrent:
+            return None, f"subagent capacity reached ({running} running). Wait for a briefing, or cancel one."
+        now = self.clock()
+        try:
+            parent_chat = await fx.get_chat(parent_chat_id)
+            indexed = set(((parent_chat.meta or {}).get("subagent_runs") or {}) if parent_chat else {})
+        except Exception:
+            indexed = set()
+        rec = RunRecord(
+            run_id=make_run_id(set(self.runs) | indexed), agent=agent.name, model_id=agent.model_id, task=task.strip(),
+            owner_user_id=user["id"], parent_chat_id=parent_chat_id, parent_message_id=parent_message_id,
+            child_chat_id=_uuid(), lineage=lineage, started_at=now, last_activity_at=now,
+            fallback_chain=chain, health_check_of=system_origin, context=context or "")
+        can_delegate = [a.name for a in spawnable_agents(agents, [*lineage, agent.name])]
+        prompt = child_prompt(rec.task, rec.context, agent, lineage, can_delegate)
+        try:
+            # Registered before anything can fail half-way, so a cancel during launch finds it; `launching`
+            # keeps the tick and the orphan sweep from failing it before its task exists, and the run lock makes
+            # message/interrupt/cancel wait until the launch has a task to act on.
+            await self.lock(f"run:{rec.run_id}").acquire()
+            self.launching.add(rec.run_id)
+            self.runs[rec.run_id] = rec
+            self.effects[rec.run_id] = fx
+            if parent_chat_id not in self.snapshots or snapshot:
+                self.snapshots[parent_chat_id] = snapshot
+            um, am = await fx.create_child_chat(rec, prompt, chain[0])
+            await self.index(rec, fx)
+            self.tasks[rec.run_id] = await fx.start_task(
+                rec.child_chat_id, self._drive(rec, agent, fx, um, am, [{"role": "user", "content": prompt}]))
+        except Exception as exc:
+            transition(rec, "failed", self.clock(), cause="launch-failed")
+            rec.error = str(exc)
+            await self.save(rec, fx)
+            return None, f"failed to launch the subagent: {exc}"
+        finally:
+            self.launching.discard(rec.run_id)
+            self.lock(f"run:{rec.run_id}").release()
+        if rec.status != "running":  # cancelled during the launch window
+            await fx.stop_child(rec.child_chat_id)
+        self.ensure_liveness()
+        return rec, ""
+
+    # --- the turn loop ----------------------------------------------------
+
+    async def _drive(self, rec: RunRecord, agent: AgentDefinition, fx, um: str, am: str,
+                     messages: list[dict]) -> None:
+        """The turn loop: run a turn, then decide (inbox / continue / nudge / finish / error). One per run task."""
+        tool_ids = list(dict.fromkeys([*agent.tool_ids, TOOL_ID]))
+        try:
+            while rec.status == "running":
+                rec.turns += 1
+                outcome = await self._turn_with_fallback(rec, agent, fx, um, am, messages, tool_ids)
+                rec.last_activity_at = self.clock()
+                if rec.status != "running":
+                    return  # cancelled while the turn ran
+                kind, follow = next_turn(text=outcome["text"], finish_reason=outcome["finish_reason"],
+                                         error=outcome["error"], system_prompt=agent.system_prompt,
+                                         inbox=rec.inbox, continuations=rec.continuations, nudges=rec.nudges)
+                if kind in ("nudge", "finish") and self.awaiting_children(rec):
+                    # It delegated and ended its turn, which is the correct way to wait. Do not nudge or
+                    # finish it: wait for its own sub-runs, then hand it their briefing as its next turn.
+                    if await self._wait_for_children(rec, fx):
+                        kind, follow = next_turn(text="", finish_reason=None, error=None, system_prompt=agent.system_prompt,
+                                                 inbox=rec.inbox, continuations=rec.continuations, nudges=rec.nudges)
+                    if rec.status != "running":
+                        return
+                if kind == "error":
+                    rec.error = outcome["error"]
+                    await self._finish(rec, fx, "failed", cause="model-error", last_truncated=False)
+                    return
+                if kind == "finish" and rec.inbox:
+                    # A message or briefing arrived while deciding: deliver it instead of finishing.
+                    kind, follow = next_turn(text="", finish_reason=None, error=None, system_prompt=agent.system_prompt,
+                                             inbox=rec.inbox, continuations=rec.continuations, nudges=rec.nudges)
+                if kind == "finish" or rec.turns >= self.limits.max_turns:
+                    if rec.inbox:
+                        rec.reports.append({"at": self.clock(), "system": True,
+                                            "message": f"[max_turns] {len(rec.inbox)} queued message(s) were not delivered"})
+                    await self._finish(rec, fx, "done", last_truncated=outcome["finish_reason"] == "length")
+                    return
+                if kind == "inbox":
+                    rec.inbox = []
+                elif kind == "continue":
+                    rec.continuations += 1
+                elif kind == "nudge":
+                    rec.nudges += 1
+                await self.save(rec, fx)
+                um, am, messages = await fx.append_turn(rec.child_chat_id, follow, rec.fallback_chain[rec.model_index])
+        except asyncio.CancelledError:
+            if rec.status == "running" and rec.cause != "interrupted":
+                # stop_item_tasks without our cancel(): e.g. the user pressed stop in the child chat.
+                transition(rec, "cancelled", self.clock(), cause="stopped")
+                await self.save(rec, fx)
+                self._enqueue(rec, "done")
+            raise
+        except Exception as exc:
+            if rec.status == "running":
+                rec.error = f"{type(exc).__name__}: {exc}"
+                await self._finish(rec, fx, "failed", cause="runtime-error", last_truncated=False)
+
+    def awaiting_children(self, rec: RunRecord) -> bool:
+        """Sub-runs this run delegated that are still running, or whose briefing is still being coalesced."""
+        return bool(self.ledger.pending.get(rec.child_chat_id)) or any(
+            r.status == "running" and r.parent_chat_id == rec.child_chat_id for r in self.runs.values())
+
+    async def _wait_for_children(self, rec: RunRecord, fx) -> bool:
+        """Block this run's own task (never the caller's) until a briefing for it arrives. True if one did."""
+        ev = self.wakeups.setdefault(rec.run_id, asyncio.Event())
+        while rec.status == "running" and not rec.inbox and self.awaiting_children(rec):
+            ev.clear()
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
+            rec.last_activity_at = self.clock()  # waiting on delegated work is not a stall
+        return bool(rec.inbox)
+
+    async def _turn_with_fallback(self, rec, agent, fx, um, am, messages, tool_ids) -> dict:
+        while True:
+            model_id = rec.fallback_chain[rec.model_index]
+            # The preset applies its own prompt; any other model (an override or a fallback) must be given it.
+            system = agent.system_prompt if model_id != agent.model_id else ""
+            outcome = await fx.run_turn(rec, model_id, um, am, messages, tool_ids, agent.skill_ids, agent.filter_ids,
+                                        self.limits.max_iterations, system)
+            if not outcome["error"] or rec.model_index + 1 >= len(rec.fallback_chain) or rec.status != "running":
+                return outcome
+            rec.model_index += 1
+            rec.reports.append({"at": self.clock(), "message": f"[fallback] {model_id} failed ({outcome['error']}); retrying on {rec.fallback_chain[rec.model_index]}", "system": True})
+            await fx.retarget_turn(rec.child_chat_id, am, rec.fallback_chain[rec.model_index])
+
+    async def _finish(self, rec: RunRecord, fx, status: str, *, cause: Optional[str] = None, last_truncated: bool) -> None:
+        msgs = await fx.child_messages(rec.child_chat_id)
+        agent_prompt = await self._agent_prompt(rec, fx)
+        texts = [visible_text_of(m) for m in msgs if m.get("role") == "assistant"]
+        reports = [r["message"] for r in rec.reports if not r.get("system")]
+        result = extract_run_result(texts, reports, agent_prompt, last_truncated)
+        rec.answered, rec.result, rec.salvaged_from = result.answered, result.text or None, result.salvaged_from
+        if not transition(rec, status, self.clock(), cause=cause):
+            return
+        # From here the run is terminal; a cancel (interrupt/stop racing the end of a turn) must not skip its
+        # briefing. Finish the bookkeeping in a shielded task.
+        await asyncio.shield(asyncio.ensure_future(self._after_terminal(rec, fx, status)))
+
+    async def _after_terminal(self, rec: RunRecord, fx, status: str) -> None:
+        await self.save(rec, fx)
+        if (not rec.answered and status in ("done", "failed") and self.limits.health_checks
+                and rec.agent != HEALTHCHECK_AGENT and not rec.health_check_of):
+            try:
+                await self.request_health_check(rec, fx, "ended without an answer")
+            except Exception:
+                log.exception("subagents: health check for %s could not start", rec.run_id)
+        # Always enqueue: the ledger holds it while a health check runs, and releases it after.
+        self._enqueue(rec, "done")
+
+    async def _agent_prompt(self, rec: RunRecord, fx) -> str:
+        try:
+            agent = find_agent(await fx.load_agents(), rec.model_id)
+            return agent.system_prompt if agent else ""
+        except Exception:
+            return ""
+
+    # --- health checks ----------------------------------------------------
+
+    async def request_health_check(self, target: RunRecord, fx, trigger: str) -> bool:
+        if target.agent == HEALTHCHECK_AGENT or target.health_check_of:
+            return False
+        existing = self.runs.get(target.health_check_run or "")
+        if existing is not None and existing.status == "running":
+            return True
+        if target.run_id in self.hc_in_flight:
+            return True
+        self.hc_in_flight.add(target.run_id)
+        try:
+            excerpt = transcript_excerpt(await fx.child_messages(target.child_chat_id))
+            user = {"id": target.owner_user_id}
+            hc, err = await self.spawn(fx, agent_name=HEALTHCHECK_AGENT, task=build_healthcheck_task(target, trigger, excerpt),
+                                       context="", model="", user=user, parent_chat_id=target.parent_chat_id,
+                                       parent_message_id=target.parent_message_id, snapshot={}, system_origin=target.run_id)
+            if hc is None:
+                return False
+            target.health_check_run = hc.run_id
+            await self.save(target, fx)
+            return True
+        finally:
+            self.hc_in_flight.discard(target.run_id)
+
+    # --- notices and wake --------------------------------------------------
+
+    def _enqueue(self, rec: RunRecord, kind: str, report_index: int = -1) -> None:
+        if kind == "done" and rec.health_check_of:
+            # A finished health check releases its target — but only a *finished* target. A stalled target
+            # still running is just mentioned; its own completion briefs it later.
+            target = self.runs.get(rec.health_check_of)
+            if target is not None and target.status in TERMINAL:
+                self.ledger.enqueue(target.parent_chat_id, Notice(target.run_id, "done"), self.clock())
+        self.ledger.enqueue(rec.parent_chat_id, Notice(rec.run_id, kind, report_index), self.clock())
+        self._arm_flush(rec.parent_chat_id)
+
+    def _arm_flush(self, parent_chat_id: str) -> None:
+        task = self.flush_tasks.get(parent_chat_id)
+        if task is not None and not task.done():
+            return  # the running flusher re-reads the sliding deadline
+        self.flush_tasks[parent_chat_id] = asyncio.ensure_future(self._flush_when_due(parent_chat_id))
+
+    async def _flush_when_due(self, parent_chat_id: str) -> None:
+        while True:
+            deadline = self.ledger.deadline.get(parent_chat_id)
+            if deadline is None:
+                return
+            wait = deadline - self.clock()
+            if wait > 0:
+                await asyncio.sleep(wait)
+                continue
+            await self.flush(parent_chat_id)
+            return
+
+    async def flush(self, parent_chat_id: str) -> Optional[str]:
+        async with self.lock(f"flush:{parent_chat_id}"):
+            notices = self.ledger.take(parent_chat_id)
+            if not notices:
+                return None
+            briefing, mentioned, held = compose_briefing(notices, self.runs, self.limits.max_output, self.clock())
+            for n in held:
+                # Not briefed: keep it pending without a deadline; the health check's completion re-arms it.
+                self.ledger.pending.setdefault(parent_chat_id, []).append(n)
+            if not briefing:
+                return None
+            terminal = [m for m in mentioned if m in self.runs and self.runs[m].status in TERMINAL]
+            rec = next(self.runs[m] for m in mentioned if m in self.runs)
+            fx = self.effects.get(rec.run_id) or next(iter(self.effects.values()), None)
+            if fx is None:
+                return briefing
+            child_ids = [self.runs[m].child_chat_id for m in mentioned if m in self.runs]
+            # Is the recipient itself a subagent session? Then its turn loop owns it: deliver the briefing as
+            # its next turn. Synchronously, before any await, so a waiter woken by its timeout can never see
+            # "no pending notices, no inbox" in between (that lost a nested review once).
+            waiter = next((r for r in self.runs.values() if r.child_chat_id == parent_chat_id), None)
+            if waiter is not None and waiter.status == "running":
+                waiter.inbox.append(briefing)
+                self.ledger.mark_briefed(terminal)
+                ev = self.wakeups.get(waiter.run_id)
+                if ev is not None:
+                    ev.set()
+                for m in terminal:
+                    await self.save(self.runs[m], fx)
+                await self.save(waiter, fx)
+                return briefing
+            try:
+                await fx.post_parent_briefing(rec.owner_user_id, parent_chat_id, briefing, mentioned, child_ids,
+                                              (self.snapshots.get(parent_chat_id) or {}).get("model_id") or "")
+            except Exception:
+                # The durable write failed: nothing reached the parent. Re-queue everything for the next tick.
+                log.exception("subagents: posting a briefing to chat %s failed; will retry", parent_chat_id)
+                for n in notices:
+                    if n not in held:
+                        self.ledger.pending.setdefault(parent_chat_id, []).append(n)
+                self.ledger.deadline[parent_chat_id] = self.clock() + self.limits.liveness_seconds
+                self.ensure_liveness()
+                return None
+            self.ledger.mark_briefed(terminal)
+            for m in terminal:
+                await self.save(self.runs[m], fx)
+            if waiter is not None:
+                return briefing  # a finished subagent session: the record is in its chat; nobody to wake
+            await self._wake(rec.owner_user_id, parent_chat_id, fx)
+            return briefing
+
+    async def _wake(self, owner: str, parent_chat_id: str, fx) -> None:
+        """Wake the parent once the briefing is durable. A failed wake retries the *wake* only — never a
+        re-post (that duplicated briefings every tick) — and gives up after MAX_WAKE_ATTEMPTS; the pending
+        message stays in the chat and Open WebUI drains it after the user's next turn."""
+        snapshot = self.snapshots.get(parent_chat_id) or {"model_id": ""}
+        try:
+            # Bounded: Open WebUI's wake polls until the parent is idle, then runs a whole parent turn. Neither the
+            # flush lock nor the tick may wait for that; on timeout the wake keeps running in its own task.
+            await asyncio.wait_for(asyncio.shield(asyncio.ensure_future(fx.wake_parent(owner, parent_chat_id, snapshot))),
+                                   timeout=WAKE_HANDOFF_SECONDS)
+            self.wake_failures.pop(parent_chat_id, None)
+        except asyncio.TimeoutError:
+            return  # still waking (the parent turn is running); nothing failed
+        except Exception:
+            n = self.wake_failures.get(parent_chat_id, 0) + 1
+            self.wake_failures[parent_chat_id] = n
+            log.warning("subagents: waking chat %s failed (attempt %d/%d)", parent_chat_id, n, MAX_WAKE_ATTEMPTS, exc_info=True)
+            if n < MAX_WAKE_ATTEMPTS:
+                self.ensure_liveness()
+                self.pending_wakes[parent_chat_id] = (owner, self.clock() + self.limits.liveness_seconds, fx)
+            else:
+                self.pending_wakes.pop(parent_chat_id, None)
+                self.wake_failures.pop(parent_chat_id, None)  # the next briefing gets its own attempts
+
+    # --- control actions ---------------------------------------------------
+
+    async def report(self, rec: RunRecord, fx, message: str) -> None:
+        rec.reports.append({"at": self.clock(), "message": message})
+        rec.last_activity_at = self.clock()
+        await self.save(rec, fx)
+        self._enqueue(rec, "report", len(rec.reports) - 1)
+
+    async def message(self, rec: RunRecord, fx, text: str) -> str:
+        async with self.lock(f"run:{rec.run_id}"):
+            if rec.status != "running":
+                return f"{rec.run_id} is {rec.status}; nothing to deliver to."
+            rec.inbox.append(text)
+            ev = self.wakeups.get(rec.run_id)
+            if ev is not None:
+                ev.set()  # a run waiting on its own sub-runs takes the message now
+            await self.save(rec, fx)
+            return f"Queued for {rec.run_id}; it is delivered as its next turn when the current one ends."
+
+    async def cancel(self, rec: RunRecord, fx) -> str:
+        async with self.lock(f"run:{rec.run_id}"):
+            if not transition(rec, "cancelled", self.clock(), cause="cancelled by caller"):
+                return f"{rec.run_id} is already {rec.status}."
+            await self.save(rec, fx)  # persist before the destructive stop
+            await fx.stop_child(rec.child_chat_id)
+            task = self.tasks.get(rec.run_id)
+            if task is not None and not task.done():
+                task.cancel()
+            if rec.health_check_of:
+                self._enqueue(rec, "done")  # releases its target
+            else:
+                self.ledger.mark_briefed([rec.run_id])  # the caller cancelled it: nothing to tell; prunable
+            return f"Cancelled {rec.run_id}. Its session keeps what it produced: {session_link(rec)}"
+
+    async def interrupt(self, rec: RunRecord, fx, text: str) -> str:
+        async with self.lock(f"run:{rec.run_id}"):
+            if rec.status != "running":
+                return f"{rec.run_id} is already {rec.status}; nothing to interrupt."
+            agent = find_agent(await fx.load_agents(), rec.model_id)
+            if agent is None:
+                return f"agent {rec.model_id} no longer exists."
+            if rec.status != "running":  # it finished while we loaded the agent list
+                return f"{rec.run_id} is already {rec.status}; nothing to interrupt."
+            rec.cause = "interrupted"
+            self.launching.add(rec.run_id)  # between tasks: not an orphan
+            try:
+                await fx.stop_child(rec.child_chat_id)
+                task = self.tasks.get(rec.run_id)
+                if task is not None and not task.done():
+                    task.cancel()
+                deadline = self.clock() + self.limits.interrupt_timeout_seconds
+                while await fx.is_active(rec.child_chat_id):
+                    if self.clock() >= deadline:
+                        rec.error = f"interrupt: the subagent did not stop within {self.limits.interrupt_timeout_seconds}s"
+                        await self._finish(rec, fx, "failed", cause="interrupt-timeout", last_truncated=False)
+                        return (f"{rec.run_id} did not stop within {self.limits.interrupt_timeout_seconds}s, so its work was "
+                                f"ended (failed, interrupt-timeout) and the new instructions were not sent. Spawn a fresh "
+                                f"subagent with them; its session is {session_link(rec)}.")
+                    await asyncio.sleep(0.25)
+                if rec.status != "running":
+                    return f"{rec.run_id} finished ({rec.status}) before the interrupt landed."
+                rec.cause = None
+                rec.nudges = rec.continuations = 0
+                um, am, messages = await fx.append_turn(rec.child_chat_id, f"Interrupted by the agent that delegated to you. New instructions:\n{text}",
+                                                        rec.fallback_chain[rec.model_index])
+                self.tasks[rec.run_id] = await fx.start_task(rec.child_chat_id, self._drive(rec, agent, fx, um, am, messages))
+            finally:
+                self.launching.discard(rec.run_id)
+            await self.save(rec, fx)
+            return f"Interrupted {rec.run_id} and sent the new instructions; it keeps its session and will brief you when done."
+
+    # --- liveness ----------------------------------------------------------
+
+    def ensure_liveness(self) -> None:
+        if self.liveness_task is None or self.liveness_task.done():
+            try:
+                self.liveness_task = asyncio.ensure_future(self._liveness_loop())
+            except RuntimeError:
+                self.liveness_task = None
+
+    async def _liveness_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.limits.liveness_seconds)
+            await self.tick()
+            if not any(r.status == "running" for r in self.runs.values()) and not self.ledger.pending and not self.pending_wakes:
+                return  # restarted lazily by the next spawn/query
+
+    async def tick(self) -> None:
+        if self.ticking:
+            return
+        self.ticking = True
+        try:
+            now = self.clock()
+            for rec in list(self.runs.values()):
+                fx = self.effects.get(rec.run_id) or next(iter(self.effects.values()), None)
+                if fx is None or rec.status != "running" or rec.run_id in self.launching:
+                    continue
+                task = self.tasks.get(rec.run_id)
+                if task is None or task.done():
+                    if await self._alive_elsewhere(rec, fx):
+                        continue
+                    # Persisted as running, but nothing drives it (server restart, or its task ended).
+                    rec.error = rec.error or "the server restarted (or the run's task ended) while it was running"
+                    await self._finish(rec, fx, "failed", cause="orphaned", last_truncated=False)
+                    continue
+                idle = now - rec.last_activity_at
+                # A health check is one short diagnosis. Bound its whole runtime (not its idleness: a hung model
+                # call looks busy), so a hung check cannot hold its target's briefing forever.
+                if rec.health_check_of and now - rec.started_at >= 2 * self.limits.stall_seconds:
+                    # A hung health check would hold its target's briefing forever; cancelling releases it.
+                    await self.cancel(rec, fx)
+                    continue
+                if (not rec.stall_checked and self.limits.health_checks and not self.awaiting_children(rec)
+                        and idle >= self.limits.stall_seconds and not await fx.is_active(rec.child_chat_id)):
+                    rec.stall_checked = True
+                    await self.request_health_check(rec, fx, f"no activity for {fmt_duration(idle)}")
+            for parent in self.ledger.due(self.clock()):
+                await self.flush(parent)
+            for parent, (owner, at, wfx) in list(self.pending_wakes.items()):
+                if at <= self.clock():
+                    self.pending_wakes.pop(parent, None)
+                    await self._wake(owner, parent, wfx)
+            self.prune()
+        finally:
+            self.ticking = False
+
+    def prune(self) -> None:
+        """Drop process-local state for runs that are finished and briefed (the record stays on disk)."""
+        for run_id, rec in list(self.runs.items()):
+            if rec.status in TERMINAL and run_id in self.ledger.briefed_done and \
+                    not any(n.run_id == run_id for q in self.ledger.pending.values() for n in q) and \
+                    not any(r.status == "running" and r.health_check_of == run_id for r in self.runs.values()):
+                for table in (self.tasks, self.effects, self.wakeups, self.locks):
+                    table.pop(run_id, None)
+                self.locks.pop(f"run:{run_id}", None)
+
+    async def _alive_elsewhere(self, rec: RunRecord, fx) -> bool:
+        """Under Redis, Open WebUI's task registry spans server workers: a run another worker drives is not
+        an orphan of this one."""
+        try:
+            return await fx.is_active(rec.child_chat_id)
+        except Exception:
+            return False
+
+    async def startup_sweep(self, fx) -> None:
+        """Once per process: runs persisted as running that this process never started are orphans of a
+        restart. Reconciling them here (rather than on the next query) is what wakes their parents."""
+        if self.swept:
+            return
+        self.swept = True
+        try:
+            chats = await fx.running_child_chats()
+        except Exception:
+            log.exception("subagents: startup sweep could not list running runs")
+            return
+        orphans = []
+        for chat in chats:
+            rec = RunRecord.from_json((chat.meta or {}).get("subagent_run") or {})
+            if rec is None or rec.run_id in self.tasks or rec.child_chat_id != chat.id or rec.owner_user_id != chat.user_id:
+                continue
+            if await self._alive_elsewhere(rec, fx):
+                continue
+            self.runs.setdefault(rec.run_id, rec)
+            orphans.append(self.runs[rec.run_id])
+        await self.reconcile_orphans(orphans, fx)
+
+    async def reconcile_orphans(self, records: list[RunRecord], fx) -> None:
+        """Called when a query rehydrates runs from disk: running records with no task here are orphans."""
+        for rec in records:
+            if rec.status == "running" and rec.run_id not in self.tasks and rec.run_id not in self.launching \
+                    and not await self._alive_elsewhere(rec, fx):
+                self.effects.setdefault(rec.run_id, fx)
+                rec.error = rec.error or "the server restarted while this run was in progress"
+                await self._finish(rec, fx, "failed", cause="orphaned", last_truncated=False)
+
+
+def _source_version() -> str:
+    """Identity of this file's code. Open WebUI execs the tool from a temp file and sets __file__ to it."""
+    import hashlib
+    try:
+        with open(__file__, "rb") as fh:
+            return "rt-" + hashlib.sha256(fh.read()).hexdigest()[:16]
+    except Exception:
+        return "rt-" + str(id(Runtime))
+
+
+Runtime.VERSION = _source_version()
+_ADOPTED_STATE = ("runs", "tasks", "effects", "snapshots", "ledger", "locks", "flush_tasks", "hc_in_flight", "swept",
+                  "wakeups", "wake_failures", "pending_wakes", "launching")
+
+
+def _runtime() -> Runtime:
+    """One runtime per server process, kept in sys.modules so live runs survive a tool reload.
+
+    Open WebUI re-execs this file whenever the tool is saved. A reload with different code must not
+    keep the old object (its methods are stale — measured: "'Runtime' object has no attribute
+    'swept'"), but it must not drop it either: the old runtime's runs are still executing, and a fresh
+    runtime that did not know them would fail them as orphans. So the new runtime adopts the old one's
+    state containers by reference — in-flight turns finish in the old code and write into the same
+    records, ledger and locks — and the old liveness loop is stopped so only one tick runs."""
+    reg = shared_registry()
+    old = getattr(reg, "runtime", None)
+    if old is not None and getattr(old, "VERSION", None) == Runtime.VERSION:
+        return old
+    rt = Runtime()
+    if old is not None:
+        for name in _ADOPTED_STATE:
+            if hasattr(old, name):
+                setattr(rt, name, getattr(old, name))
+        task = getattr(old, "liveness_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+    reg.runtime = rt
+    return rt
+
+
+# ---------------------------------------------------------------------------
+# 5. Tool surface
+# ---------------------------------------------------------------------------
+
+class Tools:
+    class Valves(BaseModel):
+        max_concurrent: int = Field(default=20, description="Running subagents allowed per server process (-1 = unlimited).")
+        max_iterations: int = Field(default=30, description="Tool-call iterations allowed within one subagent turn.")
+        max_turns: int = Field(default=12, description="Turns per run (inbox messages, nudge, continuations, interrupts all count).")
+        max_output: int = Field(default=30_000, description="Characters of a result copied into briefings and tool returns (the session keeps everything).")
+        liveness_seconds: int = Field(default=60, description="Seconds between liveness checks (stall + orphan detection, retrying failed notices).")
+        stall_seconds: int = Field(default=600, description="A run idle this long without finishing gets a health check.")
+        interrupt_timeout_seconds: int = Field(default=30, description="How long `interrupt` waits for the subagent to go idle.")
+        panel_refresh_seconds: int = Field(default=3, description="Live panel refresh interval (needs iframe same-origin).")
+        health_checks: bool = Field(default=True, description="Diagnose stalled or answerless runs with the healthcheck agent.")
+        show_panel: bool = Field(default=True, description="Show the inline subagent panel when a run is spawned.")
+
+    def __init__(self):
+        self.valves = self.Valves()
+
+    async def _rt_for(self, request) -> tuple[Runtime, "OpenWebUIEffects"]:
+        rt = self._rt()
+        fx = OpenWebUIEffects(request)
+        if not rt.swept:
+            await rt.startup_sweep(fx)
+        return rt, fx
+
+    def _rt(self) -> Runtime:
+        rt = _runtime()
+        v = self.valves
+        rt.limits = Limits(v.max_concurrent, v.max_iterations, v.max_turns, v.max_output, v.liveness_seconds,
+                           v.stall_seconds, v.interrupt_timeout_seconds, v.panel_refresh_seconds, v.health_checks)
+        return rt
+
+    @staticmethod
+    def _snapshot(meta: dict) -> dict:
+        return {
+            "model_id": meta.get("model_id") or (meta.get("model") or {}).get("id"),
+            "session_id": meta.get("session_id"), "tool_ids": list(meta.get("tool_ids") or []),
+            "skill_ids": list(meta.get("skill_ids") or []), "chat_context": copy.deepcopy(meta.get("chat_context")),
+            "filter_ids": list(meta.get("filter_ids") or []), "terminal_id": meta.get("terminal_id"),
+            "features": copy.deepcopy(meta.get("features") or {}), "variables": copy.deepcopy(meta.get("variables") or {}),
+        }
+
+    async def _panel(self, rt: Runtime, runs: list[RunRecord], parent_chat_id: str, emitter, scope=None) -> Optional[str]:
+        page = render_viewer_html(runs, parent_chat_id, rt.clock(), refresh_seconds=rt.limits.panel_refresh_seconds, scope=scope)
+        if emitter:
+            await emitter({"type": "embeds", "data": {"embeds": [page]}})
+            return None
+        return page
+
+    async def subagent(
+        self,
+        agent: str,
+        task: str,
+        context: str = "",
+        model: str = "",
+        __request__=None,
+        __user__: dict = None,
+        __metadata__: dict = None,
+        __chat_id__: str = None,
+        __message_id__: str = None,
+        __event_emitter__=None,
+    ) -> str:
+        """
+        Delegate a self-contained task to a specialised subagent. It runs in the background in its own chat
+        session (the user can open it), and you get a run id back at once — NOT the answer.
+        There is no blocking wait: finish your turn after delegating (do any other work first). When the
+        subagent reports or finishes you are woken automatically with a briefing that carries its answer.
+        Never poll subagent_tasks waiting for it. You may delegate to several agents in one turn; their
+        completions arrive together in one briefing.
+        :param agent: Agent name, e.g. "researcher", "worker", "reviewer" (unknown names list the available agents)
+        :param task: The task, self-contained: the subagent cannot see this conversation. Include every fact, constraint and definition it needs.
+        :param context: Optional extra context (decisions so far, data, excerpts) appended under "## Context".
+        :param model: Optional model id to run this agent on instead of its preset (disables its fallbacks).
+        :return: The run id and a link to its session, or an error explaining what to fix.
+        """
+        if __request__ is None:
+            return "Error: request context not available."
+        rt, fx = await self._rt_for(__request__)
+        meta = __metadata__ or {}
+        rec, err = await rt.spawn(fx, agent_name=agent, task=task, context=context, model=model, user=__user__ or {},
+                                  parent_chat_id=__chat_id__ or meta.get("chat_id") or "",
+                                  parent_message_id=__message_id__, snapshot=self._snapshot(meta))
+        if rec is None:
+            return f"Error: {err}"
+        if self.valves.show_panel:
+            try:
+                runs = await rt.load_parent_runs(rec.parent_chat_id, rec.owner_user_id, fx)
+                await self._panel(rt, [r for r in runs if r.status == "running" or r.run_id == rec.run_id],
+                                  rec.parent_chat_id, __event_emitter__)
+            except Exception:
+                pass
+        return json.dumps({
+            "status": "dispatched", "run_id": rec.run_id, "agent": rec.agent, "session": session_link(rec),
+            "note": f"{rec.agent} is working on it in the background. Do NOT wait or poll: end your turn now "
+                    "(after any other independent work). You will be woken with a briefing carrying its answer.",
+        }, ensure_ascii=False)
+
+    async def subagent_tasks(
+        self,
+        action: str,
+        ids: list[str] = None,
+        text: str = "",
+        __request__=None,
+        __user__: dict = None,
+        __metadata__: dict = None,
+        __chat_id__: str = None,
+        __event_emitter__=None,
+    ) -> str:
+        """
+        Inspect and steer subagent runs you delegated from this chat. None of these wait for a run to finish —
+        you are woken with a briefing when runs report or finish, so never call this in a loop.
+        Actions: "list" (all runs of this chat), "status" (is it still running), "result" (a finished run's answer
+        and reports), "message" (queue an instruction for a running subagent; delivered after its current turn,
+        without aborting it), "interrupt" (stop its current work and replace it with `text` as new instructions;
+        it keeps its session), "cancel" (stop it for good), "view" (show the live panel of runs with links to
+        open each session).
+        :param action: One of list, status, result, message, interrupt, cancel, view.
+        :param ids: Run ids (sub-xxxx). Required for status, result, message, interrupt and cancel.
+        :param text: The instruction for "message", or the replacement prompt for "interrupt".
+        :return: Text describing the runs or the outcome of the action.
+        """
+        if __request__ is None:
+            return "Error: request context not available."
+        rt, fx = await self._rt_for(__request__)
+        user_id = (__user__ or {}).get("id") or ""
+        parent = __chat_id__ or (__metadata__ or {}).get("chat_id") or ""
+        action = (action or "").strip().lower()
+        if action not in ("list", "status", "result", "message", "interrupt", "cancel", "view"):
+            return 'Error: action must be one of list, status, result, message, interrupt, cancel, view.'
+        runs = await rt.load_parent_runs(parent, user_id, fx)
+        await rt.reconcile_orphans(runs, fx)
+        rt.ensure_liveness()
+        by_id = {r.run_id: r for r in runs}
+        now = rt.clock()
+
+        if action in ("list", "view") and not ids:
+            if action == "view":
+                page = await self._panel(rt, runs, parent, __event_emitter__)
+                if page is not None:
+                    from fastapi.responses import HTMLResponse
+                    return HTMLResponse(content=page, headers={"Content-Disposition": "inline"})
+                return f"Showing the panel for {len(runs)} run(s) of this chat." if runs else "No subagent runs in this chat yet."
+            if not runs:
+                return "No subagent runs in this chat."
+            return "\n".join(f"{r.run_id}  {r.agent:<12} {r.status:<9} {fmt_duration((r.finished_at or now) - r.started_at):>7}  "
+                             f"{session_link(r)}  {r.task[:80]!r}" for r in runs)
+
+        ids = [str(i).strip() for i in (ids or []) if str(i).strip()]
+        if not ids:
+            return f'Error: action "{action}" needs at least one run id (see action "list").'
+        unknown = [i for i in ids if i not in by_id]
+        if unknown:
+            return f"Error: unknown run id(s) for this chat: {', '.join(unknown)}. Known: {', '.join(by_id) or 'none'}."
+        targets = [by_id[i] for i in ids]
+        if action in ("message", "interrupt") and not (text or "").strip():
+            return f'Error: action "{action}" needs a non-empty "text".'
+
+        out = []
+        for rec in targets:
+            if action == "status":
+                extra = f", {len(rec.inbox)} queued message(s)" if rec.inbox else ""
+                rep = f", {len(rec.reports)} report(s)" if rec.reports else ""
+                hc = f", health check {rec.health_check_run}" if rec.health_check_run else ""
+                out.append(f"{rec.run_id} ({rec.agent}): {rec.status}, {fmt_duration((rec.finished_at or now) - rec.started_at)}"
+                           f", turn {rec.turns}{extra}{rep}{hc} — {session_link(rec)}")
+            elif action == "result":
+                block = render_run_block(rec, rt.limits.max_output, now)
+                if rec.status == "running":
+                    block += "\n(still running — its answer arrives in a briefing when it finishes)"
+                reports = [r for r in rec.reports if not r.get("system")]
+                if reports:
+                    block += "\n\nReports:\n" + "\n".join(f"- {clip(str(r['message']), 2000)}" for r in reports)
+                out.append(block)
+            elif action == "message":
+                out.append(await rt.message(rec, fx, text.strip()))
+            elif action == "interrupt":
+                out.append(await rt.interrupt(rec, fx, text.strip()))
+            elif action == "cancel":
+                out.append(await rt.cancel(rec, fx))
+        if action == "view":
+            page = await self._panel(rt, targets, parent, __event_emitter__, scope=ids)
+            if page is not None:
+                from fastapi.responses import HTMLResponse
+                return HTMLResponse(content=page, headers={"Content-Disposition": "inline"})
+            return f"Showing the panel for {', '.join(ids)}."
+        return "\n\n".join(out)
+
+    async def subagent_report(
+        self,
+        message: str,
+        __request__=None,
+        __user__: dict = None,
+        __metadata__: dict = None,
+        __chat_id__: str = None,
+    ) -> str:
+        """
+        Subagents only: send an interim finding or a blocking question to the agent that delegated to you.
+        You keep running afterwards — this does not end your task, and your final answer is still your last
+        message. Do not use it for the final answer.
+        :param message: The finding or question, self-contained.
+        :return: Confirmation, or an error when this chat is not a subagent session.
+        """
+        if __request__ is None:
+            return "Error: request context not available."
+        if not (message or "").strip():
+            return "Error: message must not be empty."
+        rt, fx = await self._rt_for(__request__)
+        _, mine = await rt.lineage_of(__chat_id__ or (__metadata__ or {}).get("chat_id") or "", fx)
+        if mine is None or mine.owner_user_id != (__user__ or {}).get("id"):
+            return "Error: subagent_report is only for subagents; this chat was not delegated to. Just answer the user."
+        live = rt.runs.get(mine.run_id)
+        if live is not None and (live.child_chat_id != mine.child_chat_id or live.owner_user_id != mine.owner_user_id):
+            return "Error: subagent_report is only for subagents; this chat was not delegated to. Just answer the user."
+        rec = live or mine
+        rt.runs.setdefault(rec.run_id, rec)
+        rt.effects.setdefault(rec.run_id, fx)
+        if rec.status != "running":
+            return f"Error: run {rec.run_id} is {rec.status}."
+        await rt.report(rec, fx, message.strip())
+        return "Reported. Keep working; your final message is still your answer."

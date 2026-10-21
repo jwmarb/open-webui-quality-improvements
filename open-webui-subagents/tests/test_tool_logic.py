@@ -1,0 +1,235 @@
+#!/usr/bin/env python
+"""Pure-logic tests for tool.py (no Open WebUI needed).
+
+  python tests/test_tool_logic.py
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location("subagents_tool", ROOT / "tool.py")
+T = importlib.util.module_from_spec(spec)
+sys.modules["subagents_tool"] = T
+spec.loader.exec_module(T)
+
+PASSED, FAILED = [], []
+
+
+def check(name, cond, detail=""):
+    (PASSED if cond else FAILED).append(name)
+    print(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f" — {detail}" if detail and not cond else ""))
+
+
+def agent(name, callable_by=None, prompt="Do it. End with <result>…</result>.", fallbacks=None, **kw):
+    model = {"id": f"subagent-{name}", "base_model_id": "base", "params": {"system": prompt},
+             "meta": {"subagent": {"enabled": True, "callable_by": callable_by or [], "fallback_models": fallbacks or []},
+                      "toolIds": kw.get("tool_ids", ["subagents"]), "skillIds": [], "filterIds": []}}
+    return T.parse_agent_definition(model)
+
+
+# --- agent marker ---------------------------------------------------------
+check("marker: enabled agent parses", agent("reviewer") is not None and agent("reviewer").name == "reviewer")
+for bad, label in [({"id": "x", "meta": {}}, "no marker"),
+                   ({"id": "x", "meta": {"subagent": {"enabled": "true"}}}, "enabled is a string"),
+                   ({"id": "x", "meta": {"subagent": True}}, "marker not a dict"),
+                   ({"meta": {"subagent": {"enabled": True}}}, "no id"),
+                   ("garbage", "not a dict"),
+                   ({"id": "x", "meta": "oops"}, "meta not a dict")]:
+    check(f"marker: rejects {label}", T.parse_agent_definition(bad) is None)
+a = T.parse_agent_definition({"id": "plain-model", "meta": {"subagent": {"enabled": True, "callable_by": "Worker, any"}}})
+check("marker: comma string callable_by is lower-cased list", a.callable_by == ["worker", "any"], a.callable_by)
+check("marker: non-prefixed id keeps its name", a.name == "plain-model")
+
+agents = [agent("researcher"), agent("worker"), agent("reviewer", ["worker"]), agent("healthcheck"), agent("pub", ["any"])]
+check("find_agent: by short name", T.find_agent(agents, "reviewer").model_id == "subagent-reviewer")
+check("find_agent: by model id", T.find_agent(agents, "subagent-worker").name == "worker")
+check("find_agent: case-insensitive", T.find_agent(agents, "RESEARCHER").name == "researcher")
+check("find_agent: unknown is None", T.find_agent(agents, "nope") is None)
+
+# --- lineage ----------------------------------------------------------------
+rev, wrk, res, pub = (T.find_agent(agents, n) for n in ("reviewer", "worker", "researcher", "pub"))
+check("lineage: orchestrator may call anything", all(T.lineage_rejection([], x) is None for x in agents))
+check("lineage: worker may call reviewer", T.lineage_rejection(["worker"], rev) is None)
+check("lineage: researcher may not call reviewer", "may be called by worker" in (T.lineage_rejection(["researcher"], rev) or ""))
+check("lineage: absent callable_by is orchestrator-only", "orchestrator only" in (T.lineage_rejection(["worker"], res) or ""))
+check("lineage: any is public", T.lineage_rejection(["worker", "reviewer"], pub) is None)
+r = T.lineage_rejection(["worker", "reviewer"], wrk) or ""
+check("lineage: cycle refused, chain named", "already in this delegation chain" in r and "worker → reviewer → worker" in r, r)
+check("lineage: cycle rule wins over callable_by=any", "already in" in (T.lineage_rejection(["pub"], pub) or ""))
+check("lineage: system origin skips callable_by", T.lineage_rejection(["researcher"], rev, system=True) is None)
+check("lineage: system origin keeps the cycle rule", T.lineage_rejection(["worker"], wrk, system=True) is not None)
+check("spawnable: healthcheck never offered", "healthcheck" not in [a.name for a in T.spawnable_agents(agents, [])])
+check("spawnable: worker sees reviewer + pub", sorted(a.name for a in T.spawnable_agents(agents, ["worker"])) == ["pub", "reviewer"])
+
+# --- fallback chain -------------------------------------------------------
+fa = agent("f", fallbacks=["m2", "M2", "subagent-f", "m3"])
+check("fallback: preset first, deduped case-insensitively", T.fallback_chain(fa) == ["subagent-f", "m2", "m3"], T.fallback_chain(fa))
+check("fallback: explicit model is a singleton", T.fallback_chain(fa, "  other ") == ["other"])
+
+# --- answers ------------------------------------------------------------------
+RP = "End with <result>."
+check("answer: plain prompt accepts any visible text", T.qualifies_as_answer("hi", "no contract"))
+check("answer: empty never qualifies", not T.qualifies_as_answer("   ", None))
+check("answer: contract needs a complete element", not T.qualifies_as_answer("<result> half", RP))
+check("answer: contract accepts complete element", T.qualifies_as_answer("x <result>ok</result>", RP))
+check("answer: close before open does not count", not T.qualifies_as_answer("</result> <result>", RP))
+check("unclosed result detected", T.has_unclosed_result("a <result> b") and not T.has_unclosed_result("<result>b</result>"))
+check("extract_result_text strips the tags", T.extract_result_text("pre <result>\n body \n</result> post") == "body")
+
+msg_reasoning_only = {"content": "", "output": [{"type": "reasoning", "content": [{"type": "output_text", "text": "secret"}]}]}
+check("visible text: reasoning-only message is empty (measured shape)", T.visible_text_of(msg_reasoning_only) == "")
+msg = {"content": "ignored", "output": [{"type": "reasoning", "content": [{"text": "think"}]},
+                                       {"type": "message", "content": [{"type": "output_text", "text": "visible"}]}]}
+check("visible text: output message parts win, reasoning excluded", T.visible_text_of(msg) == "visible")
+check("visible text: content fallback strips reasoning details",
+      T.visible_text_of({"content": '<details type="reasoning" done="true">x</details>\nAnswer'}) == "Answer")
+check("visible text: non-dict is empty", T.visible_text_of(None) == "")
+
+# --- salvage ladder -------------------------------------------------------------
+big = "x" * T.SUBSTANTIAL_ANSWER_CHARS
+cases = [
+    ("clean answer", ["<result>a</result>"], [], RP, False, (True, None)),
+    ("earlier strict answer behind filler", ["<result>real</result>", "ok done"], [], RP, False, (True, "earlier-message")),
+    ("report args", ["filler"], ["<result>from report</result>"], RP, False, (True, "done-arguments")),
+    ("substantial last text, truncated", [big + " <result> cut"], [], RP, True, (True, "truncated-answer")),
+    ("substantial earlier text", [big, "short"], [], RP, False, (True, "earlier-message")),
+    ("any text", ["short"], [], RP, False, (True, "non-conforming")),
+    ("nothing", ["", "  "], [], RP, False, (False, None)),
+    ("no contract: last text is clean", ["anything"], [], "plain", False, (True, None)),
+]
+for name, texts, reps, prompt, trunc, want in cases:
+    got = T.extract_run_result(texts, reps, prompt, trunc)
+    check(f"salvage: {name}", (got.answered, got.salvaged_from) == want, (got.answered, got.salvaged_from))
+check("salvage: 399 chars is not substantial", T.extract_run_result(["y" * 399], [], RP).salvaged_from == "non-conforming")
+
+# --- turn policy ---------------------------------------------------------------
+base = dict(error=None, system_prompt=RP, inbox=[], continuations=0, nudges=0)
+check("turn: error wins", T.next_turn(text="x", finish_reason=None, **{**base, "error": "boom"})[0] == "error")
+check("turn: inbox before anything else", T.next_turn(text="", finish_reason="length", **{**base, "inbox": ["hey"]})[0] == "inbox")
+check("turn: inbox text carries the message", "hey" in T.next_turn(text="", finish_reason=None, **{**base, "inbox": ["hey"]})[1])
+check("turn: length + no answer -> continue", T.next_turn(text="<result> half", finish_reason="length", **base)[0] == "continue")
+check("turn: unclosed result w/o finish_reason -> continue", T.next_turn(text="<result> half", finish_reason=None, **base)[0] == "continue")
+check("turn: continuation bound is 3",
+      T.next_turn(text="<result> half", finish_reason="length", **{**base, "continuations": 3})[0] == "nudge")
+check("turn: answered length stop finishes", T.next_turn(text="<result>a</result>", finish_reason="length", **base)[0] == "finish")
+check("turn: no answer -> one nudge", T.next_turn(text="", finish_reason="stop", **base)[0] == "nudge")
+check("turn: nudge is spent once", T.next_turn(text="", finish_reason="stop", **{**base, "nudges": 1})[0] == "finish")
+check("turn: nudge text names <result> under the contract", "<result>" in T.nudge_message(True) and "<result>" not in T.nudge_message(False))
+
+# --- transitions -----------------------------------------------------------------
+def rec(**kw):
+    d = dict(run_id="sub-0001", agent="worker", model_id="subagent-worker", task="t", owner_user_id="u",
+             parent_chat_id="p", parent_message_id="m", child_chat_id="c", lineage=[], started_at=100.0)
+    d.update(kw)
+    return T.RunRecord(**d)
+
+r = rec()
+check("transition: running -> done", T.transition(r, "done", 200) and r.status == "done" and r.finished_at == 200)
+check("transition: done is terminal", not T.transition(r, "failed", 201) and r.status == "done")
+r = rec(); T.transition(r, "failed", 200)
+check("transition: recent failed -> done is a late completion", T.transition(r, "done", 300) and r.cause == "late-completion")
+r = rec(); T.transition(r, "failed", 200)
+check("transition: stale failed is not revived", not T.transition(r, "done", 200 + T.REVIVAL_WINDOW_SECONDS + 1))
+r = rec(); T.transition(r, "cancelled", 150)
+check("transition: cancelled is terminal", not T.transition(r, "done", 151))
+check("transition: unknown target refused", not T.transition(rec(), "exploded", 1))
+
+# --- record round trip ----------------------------------------------------------
+r = rec(reports=[{"at": 1, "message": "m"}], inbox=["x"])
+r2 = T.RunRecord.from_json(json.loads(json.dumps(r.to_json())))
+check("record: JSON round trip", r2 == r)
+check("record: bad run id rejected", T.RunRecord.from_json({**r.to_json(), "run_id": "evil"}) is None)
+check("record: bad status rejected", T.RunRecord.from_json({**r.to_json(), "status": "zombie"}) is None)
+check("record: non-string health_check_of dropped", T.RunRecord.from_json({**r.to_json(), "health_check_of": 5}).health_check_of is None)
+check("record: unknown keys ignored", T.RunRecord.from_json({**r.to_json(), "future_field": 1}) is not None)
+check("record: not a dict", T.RunRecord.from_json("x") is None)
+
+ids = iter(["0001", "0001", "0002"])
+check("run id: collision retried", T.make_run_id({"sub-0001"}, lambda: next(ids)) == "sub-0002")
+check("run id: format", re.match(r"^sub-[0-9a-f]{4}$", T.make_run_id(set())))
+
+# --- rendering -----------------------------------------------------------------------
+r = rec(status="done", finished_at=165, answered=True, result="pre <result>THE ANSWER</result>")
+blk = T.render_run_block(r, 30000, 1000)
+check("block: names id, agent, status, duration, session link",
+      all(s in blk for s in ("sub-0001", "worker", "done", "1m05s", "/c/c")) and "THE ANSWER" in blk and "<result>" not in blk, blk)
+r.salvaged_from = "non-conforming"
+check("block: salvage is labelled", "[salvaged: non-conforming" in T.render_run_block(r, 30000, 1000))
+check("block: max_output clips the copy only", "[output truncated" in T.render_run_block(rec(status="done", finished_at=1, answered=True, result="z" * 50), 10, 1) )
+check("block: failed without answer says so", "(no final answer" in T.render_run_block(rec(status="failed", finished_at=1), 100, 1))
+
+# --- ledger + briefing -------------------------------------------------------------
+L = T.Ledger(window=1.2)
+d1 = L.enqueue("p", T.Notice("sub-0001", "done"), 10.0)
+d2 = L.enqueue("p", T.Notice("sub-0002", "done"), 10.5)
+check("ledger: window slides", d1 == 11.2 and d2 == 11.7)
+check("ledger: not due before the deadline", L.due(11.5) == [])
+check("ledger: due after", L.due(11.7) == ["p"])
+L.enqueue("p", T.Notice("sub-0001", "done"), 11.0)
+taken = L.take("p")
+check("ledger: one batch, deduped", [n.run_id for n in taken] == ["sub-0001", "sub-0002"])
+L.enqueue("p", T.Notice("sub-0001", "done"), 20.0)
+check("ledger: taking does not mark briefed (only delivery of a terminal outcome does)", [n.run_id for n in L.pending["p"]] == ["sub-0001"])
+L.take("p"); L.mark_briefed(["sub-0001"]); L.enqueue("p", T.Notice("sub-0001", "done"), 21.0)
+check("ledger: a delivered terminal outcome is not re-briefed", L.pending.get("p") in (None, []))
+
+runs = {
+    "sub-0001": rec(run_id="sub-0001", status="done", finished_at=150, answered=True, result="<result>A</result>"),
+    "sub-0002": rec(run_id="sub-0002", agent="researcher", status="done", finished_at=160, answered=True, result="<result>B</result>", child_chat_id="c2"),
+    "sub-0003": rec(run_id="sub-0003", status="running", child_chat_id="c3"),
+}
+text, mentioned, held = T.compose_briefing([T.Notice("sub-0001", "done"), T.Notice("sub-0002", "done")], runs, 30000, 200)
+check("briefing: both runs in one message", text and "sub-0001" in text and "sub-0002" in text and "A" in text and "B" in text)
+check("briefing: still-running tail", "Still running: sub-0003" in text and "do not poll" in text)
+check("briefing: mentioned ids", mentioned == ["sub-0001", "sub-0002"] and held == [])
+
+# Health-check deferral and release
+runs = {
+    "sub-00aa": rec(run_id="sub-00aa", status="done", finished_at=150, answered=False, health_check_run="sub-00bb"),
+    "sub-00bb": rec(run_id="sub-00bb", agent="healthcheck", status="running", health_check_of="sub-00aa", child_chat_id="hc"),
+}
+text, mentioned, held = T.compose_briefing([T.Notice("sub-00aa", "done")], runs, 30000, 200)
+check("health: target held while its check runs", text is None and [n.run_id for n in held] == ["sub-00aa"])
+runs["sub-00bb"].status = "done"; runs["sub-00bb"].answered = True; runs["sub-00bb"].result = "<result>diagnosis</result>"
+text, mentioned, held = T.compose_briefing([T.Notice("sub-00bb", "done"), T.Notice("sub-00aa", "done")], runs, 30000, 200)
+check("health: check and target released together", text and "diagnosis" in text and "sub-00aa" in text and held == [], text)
+check("health: target briefed once", text.count("### sub-00aa") == 1, text)
+runs["sub-00bb"].status = "cancelled"
+text, _, _ = T.compose_briefing([T.Notice("sub-00bb", "done")], runs, 30000, 200)
+check("health: a cancelled check still releases the target", text and "### sub-00aa" in text)
+
+r = rec(status="running", reports=[{"at": 1, "message": "Need the DB name"}])
+text, mentioned, _ = T.compose_briefing([T.Notice("sub-0001", "report", 0)], {"sub-0001": r}, 30000, 2)
+check("report: rendered with a message hint", "Need the DB name" in text and 'action="message"' in text)
+
+task = T.build_healthcheck_task(rec(task="Find ```x```"), "ended without an answer", "[user] hi")
+check("healthcheck task: four sections + <result>", all(f"{i}." in task for i in range(1, 5)) and "<result>" in task)
+check("healthcheck task: original task quoted", "Find ```x```" in task and "[user] hi" in task)
+ex = T.transcript_excerpt([{"role": "user", "content": "u" * 100}, {"role": "assistant", "content": "a" * 100}], limit=50)
+check("excerpt: bounded from the end", ex.startswith("…") and len(ex) <= 51 and ex.endswith("a" * 10))
+
+p = T.child_prompt("Do X", "ctx", agent("reviewer", ["worker"]), ["worker"], [])
+check("child prompt: task, context, caller, result contract", all(s in p for s in ("Do X", "## Context", "`worker`", "<result>")))
+p = T.child_prompt("Do X", "", agent("worker"), [], ["reviewer"])
+check("child prompt: delegation targets listed", "delegate with `subagent` to: reviewer" in p and "## Context" not in p)
+
+# --- viewer ----------------------------------------------------------------------
+evil = rec(task="</script><script>alert(1)</script>", agent="<b>x</b>", status="done", finished_at=2,
+           answered=True, result="<result><img src=x onerror=alert(1)></result>", child_chat_id="abc")
+page = T.render_viewer_html([evil], "parent-1", 3)
+data = re.search(r"<script type='application/json' id='sa-data'>(.*?)</script>", page, re.S).group(1)
+check("viewer: JSON block cannot close its script tag", "</script>" not in data and "<" not in data)
+check("viewer: JSON parses back to the raw text", json.loads(data)["runs"][0]["task"] == evil.task)
+check("viewer: static rows escaped", "<b>x</b>" not in page.split("<script")[0] and "&lt;b&gt;x&lt;/b&gt;" in page)
+check("viewer: open-session link opens a new tab (sandbox blocks _top)", 'href="/c/abc" target="_blank"' in page and 'openInApp' in page)
+check("viewer: only same-origin API paths", all(u.startswith("/api/v1/") for u in re.findall(r"fetch\('([^']+)", page)))
+check("viewer: posts its height", "iframe:height" in page)
+
+print()
+print(f"{len(PASSED)}/{len(PASSED) + len(FAILED)} checks passed")
+sys.exit(1 if FAILED else 0)
