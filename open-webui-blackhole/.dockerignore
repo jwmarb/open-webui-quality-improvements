@@ -1,0 +1,7 @@
+# Ignore everything; the Dockerfile only needs the core package.
+*
+!open_webui_blackhole/
+open_webui_blackhole/build/
+open_webui_blackhole/*.egg-info/
+**/__pycache__/
+**/.mypy_cache/

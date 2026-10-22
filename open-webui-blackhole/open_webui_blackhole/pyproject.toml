@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "open-webui-blackhole"
+version = "0.1.0"
+description = "Deterministic conversation compaction and session-aware observational memory for Open WebUI."
+requires-python = ">=3.11"
+dependencies = [
+    "httpx",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "mypy",
+    "pydantic==2.13.4",
+    "regex==2026.5.9",
+    "sqlalchemy",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["open_webui_blackhole*"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true

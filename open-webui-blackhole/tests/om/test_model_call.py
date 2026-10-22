@@ -1,0 +1,451 @@
+"""Tests for the worker model-call helper (Task 5).
+
+Pins:
+- ``call_model`` adapter-chain semantics: first success wins, failures are
+  classified for cooldown, timeouts are cooldown-worthy, ``CancelledError``
+  propagates, and the prompt budget is checked before any I/O.
+- ``parse_json_lenient``: fences, prose prefixes, think blocks, and braces
+  inside JSON strings.
+- ``resolve_context_window``: ``num_ctx`` when present, default otherwise.
+- ``OpenWebUIChatAdapter`` with injected fakes: payload shape
+  (``stream=False``, model id, positive ``max_tokens``, task label), reading
+  content from dict / list-of-one / fake-response-object bodies, HTTP-error
+  responses, and unknown models.
+- ``mark_cooldown`` / ``cooldown_active`` round-trip through
+  ``SQLiteLedgerStore``.
+- The cooldown classifier ported from pi-blackhole
+  ``src/om/retryable-error.ts``.
+
+Async tests are plain sync functions calling ``asyncio.run`` — no
+pytest-asyncio dependency.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import types
+from dataclasses import replace
+
+import pytest
+
+import open_webui_blackhole  # noqa: F401  (core imports cleanly without an OWUI runtime)
+from open_webui_blackhole.ledger import SQLiteLedgerStore
+from open_webui_blackhole.om import (
+    ChatAdapter,
+    ModelCallRequest,
+    OpenWebUIChatAdapter,
+    call_model,
+    cooldown_active,
+    create_openwebui_adapter,
+    is_cooldown_worthy_error,
+    mark_cooldown,
+    parse_json_lenient,
+    prompt_fits_budget,
+    resolve_context_window,
+)
+
+# ── Fixtures ─────────────────────────────────────────────────────────────────
+
+
+class _FakeAdapter:
+    """Records calls; returns a result, raises an exception, or runs a func."""
+
+    def __init__(self, result: str | None = None, exc: BaseException | None = None, func=None) -> None:
+        self.calls: list[tuple[str, object, int, str]] = []
+        self._result = result
+        self._exc = exc
+        self._func = func
+
+    async def complete(
+        self,
+        model_id: str,
+        messages: object,
+        max_tokens: int,
+        task: str,
+    ) -> str:
+        self.calls.append((model_id, messages, max_tokens, task))
+        if self._func is not None:
+            return await self._func(model_id, messages, max_tokens, task)
+        if self._exc is not None:
+            raise self._exc
+        assert self._result is not None
+        return self._result
+
+
+REQUEST = ModelCallRequest(
+    model_id="provider/model",
+    messages=({"role": "user", "content": "observe this chat"},),
+    max_tokens=256,
+    context_window=4096,
+)
+
+
+# ── call_model: adapter chain semantics ──────────────────────────────────────
+
+
+def test_first_adapter_wins_and_second_is_never_called():
+    first = _FakeAdapter(result='{"observations": []}')
+    second = _FakeAdapter(result='{"observations": ["never"]}')
+    result = asyncio.run(call_model(REQUEST, adapters=(first, second)))
+    assert result is not None and result.ok is True
+    assert result.data == {"observations": []}
+    assert result.model_id == "provider/model"
+    assert result.raw_text == '{"observations": []}'
+    assert len(first.calls) == 1
+    assert second.calls == []
+    # The adapter receives the model id and the default task label.
+    assert first.calls[0][0] == "provider/model"
+    assert first.calls[0][3] == "blackhole_worker"
+
+
+def test_prompt_budget_rejects_before_io():
+    request = replace(REQUEST, messages=({"role": "user", "content": "x" * 8000},), context_window=1000)
+    adapter = _FakeAdapter(result="{}")
+    assert asyncio.run(call_model(request, adapters=(adapter,))) is None
+    assert adapter.calls == []
+    # The budget math itself: ceil(8000/4) + 256 = 2256 > 1000.
+    assert prompt_fits_budget(request) is False
+    assert prompt_fits_budget(REQUEST) is True
+
+
+def test_call_model_skips_malformed_worker_json():
+    adapter = _FakeAdapter(result="not { json")
+    assert asyncio.run(call_model(REQUEST, adapters=(adapter,))) is None
+    assert len(adapter.calls) == 1
+
+
+def test_all_adapters_failed_429_is_cooldown_worthy():
+    adapter = _FakeAdapter(exc=Exception("429 Too Many Requests"))
+    result = asyncio.run(call_model(REQUEST, adapters=(adapter,)))
+    assert result is not None
+    assert result.ok is False
+    assert result.data is None
+    assert "429 Too Many Requests" in result.error
+    assert result.cooldown_worthy is True
+
+
+def test_all_adapters_failed_plain_error_is_not_cooldown_worthy():
+    adapter = _FakeAdapter(exc=Exception("boom"))
+    result = asyncio.run(call_model(REQUEST, adapters=(adapter,)))
+    assert result is not None
+    assert result.ok is False
+    assert result.cooldown_worthy is False
+
+
+def test_timeout_is_cooldown_worthy_failure():
+    async def slow(model_id: str, messages: object, max_tokens: int, task: str) -> str:
+        await asyncio.sleep(0.5)
+        return "{}"
+
+    request = replace(REQUEST, timeout_seconds=0.01)
+    result = asyncio.run(call_model(request, adapters=(_FakeAdapter(func=slow),)))
+    assert result is not None
+    assert result.ok is False
+    assert result.cooldown_worthy is True
+    assert "timed out" in result.error
+
+
+def test_cancelled_error_propagates_out_of_call_model():
+    async def cancelled(model_id: str, messages: object, max_tokens: int, task: str) -> str:
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(call_model(REQUEST, adapters=(_FakeAdapter(func=cancelled),)))
+
+
+def test_second_adapter_used_when_first_raises():
+    first = _FakeAdapter(exc=Exception("429 Too Many Requests"))
+    second = _FakeAdapter(result='{"observations": ["ok"]}')
+    result = asyncio.run(call_model(REQUEST, adapters=(first, second)))
+    assert result is not None and result.ok is True
+    assert result.data == {"observations": ["ok"]}
+    assert len(first.calls) == 1
+    assert len(second.calls) == 1
+
+
+def test_non_positive_max_tokens_is_clamped_to_one():
+    request = replace(REQUEST, max_tokens=0)
+    adapter = _FakeAdapter(result="{}")
+    asyncio.run(call_model(request, adapters=(adapter,)))
+    assert adapter.calls[0][2] == 1
+    # The budget check uses the clamped value too.
+    assert prompt_fits_budget(replace(REQUEST, max_tokens=-5, context_window=4)) is False
+    assert prompt_fits_budget(replace(REQUEST, max_tokens=-5)) is True
+
+
+# ── parse_json_lenient ───────────────────────────────────────────────────────
+
+
+def test_lenient_json_accepts_fences_and_prefix():
+    assert parse_json_lenient('Result:\n```json\n{"ids":["abc"]}\n```') == {"ids": ["abc"]}
+
+
+def test_lenient_json_ignores_thinking_block_with_brace():
+    assert parse_json_lenient('<think>{ "draft": 1 }</think>\n{"ids": ["abc"]}') == {"ids": ["abc"]}
+    assert (
+        parse_json_lenient("<thinking>draft { \"not\": \"json\" }</thinking>\n[1, 2, 3]")
+        == [1, 2, 3]
+    )
+
+
+def test_lenient_json_handles_brace_inside_string():
+    assert parse_json_lenient('{"note": "a { b", "n": 1}') == {"note": "a { b", "n": 1}
+    # An escaped quote inside the string must not close it.
+    assert parse_json_lenient('{"s": "a \\" { b", "n": 2}') == {"s": 'a " { b', "n": 2}
+
+
+def test_lenient_json_returns_none_without_json():
+    assert parse_json_lenient("") is None
+    assert parse_json_lenient("no json here at all") is None
+    assert parse_json_lenient("unbalanced { only") is None
+
+
+# ── resolve_context_window ───────────────────────────────────────────────────
+
+
+def test_resolve_context_window_prefers_num_ctx():
+    assert resolve_context_window({"info": {"params": {"num_ctx": 32000}}}) == 32000
+    assert resolve_context_window(None) == 128_000
+    assert resolve_context_window({}) == 128_000
+    assert resolve_context_window({"info": {"params": {}}}) == 128_000
+    # A bool is not a positive int.
+    assert resolve_context_window({"info": {"params": {"num_ctx": True}}}) == 128_000
+    assert resolve_context_window({"info": {"params": {"num_ctx": 0}}}) == 128_000
+    assert resolve_context_window({"info": {"params": {"num_ctx": -1}}}) == 128_000
+
+
+# ── OpenWebUIChatAdapter with injected fakes ─────────────────────────────────
+
+
+class _State:
+    def __init__(self) -> None:
+        self.MODELS = {"provider/model": {"info": {"params": {"num_ctx": 4096}}}}
+
+
+class _FakeApp:
+    def __init__(self) -> None:
+        self.state = _State()
+
+
+class _FakeRequest:
+    def __init__(self) -> None:
+        self.state: dict[str, object] = {}
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, body: bytes) -> None:
+        self.status_code = status_code
+        self.body = body
+
+
+def _adapter_with_response(captured: dict[str, object], response: object) -> OpenWebUIChatAdapter:
+    async def fake_generate(request: object, form_data: dict, user: object) -> object:
+        captured["request"] = request
+        captured["form_data"] = form_data
+        captured["user"] = user
+        return response
+
+    return OpenWebUIChatAdapter(
+        app=_FakeApp(),
+        user={"id": "u1", "role": "user"},
+        generate=fake_generate,
+        build_request=_FakeRequest,
+    )
+
+
+def test_openwebui_adapter_sends_expected_payload_and_reads_dict_response():
+    captured: dict[str, object] = {}
+    adapter = _adapter_with_response(
+        captured, {"choices": [{"message": {"content": '{"observations": []}'}}]}
+    )
+    text = asyncio.run(
+        adapter.complete("provider/model", ({"role": "user", "content": "hi"},), 128, "blackhole_worker")
+    )
+    assert text == '{"observations": []}'
+    payload = captured["form_data"]
+    assert isinstance(payload, dict)
+    assert payload["model"] == "provider/model"
+    assert payload["stream"] is False
+    assert payload["max_tokens"] == 128
+    assert payload["metadata"] == {"task": "blackhole_worker"}
+    assert payload["messages"] == [{"role": "user", "content": "hi"}]
+
+
+def test_openwebui_adapter_reads_list_of_one_response():
+    captured: dict[str, object] = {}
+    body = {"choices": [{"message": {"reasoning_content": "thought"}}]}
+    adapter = _adapter_with_response(captured, [body])
+    text = asyncio.run(adapter.complete("provider/model", ({"role": "user", "content": "hi"},), 8, "t"))
+    assert text == "thought"
+
+
+def test_openwebui_adapter_reads_fake_response_object_body():
+    captured: dict[str, object] = {}
+    body = json.dumps({"choices": [{"message": {"content": "x"}}]}).encode("utf-8")
+    adapter = _adapter_with_response(captured, _FakeResponse(200, body))
+    text = asyncio.run(adapter.complete("provider/model", ({"role": "user", "content": "hi"},), 8, "t"))
+    assert text == "x"
+
+
+def test_openwebui_adapter_http_error_response_is_cooldown_worthy():
+    captured: dict[str, object] = {}
+    adapter = _adapter_with_response(captured, _FakeResponse(429, b'{"error": "rate limited"}'))
+    with pytest.raises(Exception) as excinfo:
+        asyncio.run(adapter.complete("provider/model", ({"role": "user", "content": "hi"},), 8, "t"))
+    assert str(excinfo.value).startswith("HTTP 429")
+    # Through call_model it is a cooldown-worthy failure.
+    result = asyncio.run(call_model(REQUEST, adapters=(adapter,)))
+    assert result is not None and result.ok is False
+    assert result.cooldown_worthy is True
+    assert "HTTP 429" in result.error
+
+
+def test_openwebui_adapter_unknown_model_is_cooldown_worthy():
+    captured: dict[str, object] = {}
+    adapter = _adapter_with_response(captured, {"choices": []})
+    request = replace(REQUEST, model_id="provider/missing")
+    result = asyncio.run(call_model(request, adapters=(adapter,)))
+    assert result is not None and result.ok is False
+    assert result.cooldown_worthy is True
+    assert "Model not found" in result.error
+    # The registry check happens before generate is called.
+    assert "form_data" not in captured
+
+
+def test_create_openwebui_adapter_returns_none_without_runtime():
+    assert create_openwebui_adapter(_FakeApp(), {"id": "u1", "role": "user"}) is None
+
+
+
+def _install_fake_host_modules(monkeypatch) -> None:
+    """Fake ``open_webui`` / ``starlette`` in ``sys.modules`` so the factory's
+    lazy imports succeed, letting the ``None``-user guard run for real."""
+
+    class _UserModel:
+        @classmethod
+        def model_validate(cls, data: object) -> object:
+            return object()
+
+    users_module = types.ModuleType("open_webui.models.users")
+    users_module.UserModel = _UserModel
+
+    async def _generate(*args: object, **kwargs: object) -> object:
+        return {}
+
+    chat_module = types.ModuleType("open_webui.utils.chat")
+    chat_module.generate_chat_completion = _generate
+
+    class _Request:
+        def __init__(self, scope: object) -> None:
+            self.state = types.SimpleNamespace()
+
+    requests_module = types.ModuleType("starlette.requests")
+    requests_module.Request = _Request
+
+    for name, module in (
+        ("open_webui", types.ModuleType("open_webui")),
+        ("open_webui.models", types.ModuleType("open_webui.models")),
+        ("open_webui.models.users", users_module),
+        ("open_webui.utils", types.ModuleType("open_webui.utils")),
+        ("open_webui.utils.chat", chat_module),
+        ("starlette", types.ModuleType("starlette")),
+        ("starlette.requests", requests_module),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+def test_create_openwebui_adapter_returns_none_for_none_user(monkeypatch):
+    # With the host runtime faked in, a None user must be rejected by the
+    # guard itself — before any validation — not by a failed import.
+    _install_fake_host_modules(monkeypatch)
+    assert create_openwebui_adapter(_FakeApp(), None) is None
+    # A non-None user proceeds past the guard.
+    adapter = create_openwebui_adapter(_FakeApp(), {"id": "u1", "role": "user"})
+    assert isinstance(adapter, OpenWebUIChatAdapter)
+
+
+def test_non_positive_timeout_is_clamped_and_still_succeeds():
+    async def fast(model_id: str, messages: object, max_tokens: int, task: str) -> str:
+        return "{}"
+
+    for timeout in (0.0, -5.0):
+        request = replace(REQUEST, timeout_seconds=timeout)
+        adapter = _FakeAdapter(func=fast)
+        result = asyncio.run(call_model(request, adapters=(adapter,)))
+        assert result is not None and result.ok is True, timeout
+        assert len(adapter.calls) == 1
+
+
+def test_openwebui_adapter_skips_non_dict_output_items():
+    captured: dict[str, object] = {}
+    response = {
+        "output": [
+            "junk",           # non-dict item: skipped
+            None,             # non-dict item: skipped
+            42,               # non-dict item: skipped
+            {
+                "content": [
+                    {"text": "a"},
+                    "more junk",          # non-dict content: skipped
+                    7,                    # non-dict content: skipped
+                    {"content": "b"},
+                ]
+            },
+        ]
+    }
+    adapter = _adapter_with_response(captured, response)
+    text = asyncio.run(adapter.complete("provider/model", ({"role": "user", "content": "hi"},), 8, "t"))
+    assert text == "a\nb"
+
+# ── Cooldown bookkeeping ─────────────────────────────────────────────────────
+
+
+def test_mark_cooldown_and_cooldown_active_round_trip(tmp_path):
+    store = SQLiteLedgerStore(str(tmp_path / "db.sqlite"))
+    assert cooldown_active(store, "c1", "observer", "provider/model", 1000.0) is False
+    mark_cooldown(store, "c1", "observer", "provider/model", 2000.0)
+    assert cooldown_active(store, "c1", "observer", "provider/model", 1000.0) is True
+    # The deadline itself is not active.
+    assert cooldown_active(store, "c1", "observer", "provider/model", 2000.0) is False
+    # Worker and chat keys are independent.
+    assert cooldown_active(store, "c1", "reflector", "provider/model", 1000.0) is False
+    assert cooldown_active(store, "c2", "observer", "provider/model", 1000.0) is False
+    # A second worker's cooldown coexists with the first.
+    mark_cooldown(store, "c1", "reflector", "provider/other", 3000.0)
+    assert store.get_state("c1").cooldowns == {
+        "observer": {"provider/model": 2000.0},
+        "reflector": {"provider/other": 3000.0},
+    }
+
+
+# ── Cooldown classifier (port of src/om/retryable-error.ts) ──────────────────
+
+
+def test_classifier_ports_upstream_semantics():
+    # Transient / retryable.
+    for msg in (
+        "provider returned error",
+        "rate limit reached",
+        "503 Service Unavailable",
+        "request timed out",
+        "connection refused",
+        "websocket closed",
+    ):
+        assert is_cooldown_worthy_error(Exception(msg)) is True, msg
+    # Deterministic client errors.
+    for msg in (
+        "HTTP 401: unauthorized",
+        "status: 404",
+        "error: 422",
+        "403 RegionError",
+    ):
+        assert is_cooldown_worthy_error(Exception(msg)) is True, msg
+    # "Model not found" is cooldown-worthy (context ruling 3).
+    assert is_cooldown_worthy_error(Exception("Model not found: provider/x")) is True
+    # Worker framing with a bare code and no signal word must NOT cool:
+    # "processed 401 rows" is not a status line.
+    assert is_cooldown_worthy_error(Exception("Observer API error: processed 401 rows")) is False
+    # Plain text is not cooldown-worthy.
+    assert is_cooldown_worthy_error(Exception("boom")) is False

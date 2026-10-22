@@ -1,0 +1,24 @@
+{
+  "compaction": {
+    "enabled": true,
+    "compactAfterTokens": 24000,
+    "compactAfterRatio": 0.75,
+    "compactReserveTokens": 4000,
+    "keepRecentMessages": 6
+  },
+  "memory": {
+    "enabled": true,
+    "observerThresholdTokens": 8000,
+    "observerMaxObservations": 40,
+    "reflectorTriggerObservations": 12,
+    "dropperTriggerObservations": 25,
+    "preambleTokenBudget": 1500
+  },
+  "models": {
+    "observer": [],
+    "reflector": [],
+    "dropper": []
+  },
+  "cooldownSeconds": 60,
+  "debug": false
+}
