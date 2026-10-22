@@ -10,11 +10,10 @@ from pathlib import Path
 
 import pytest
 
+from conftest import PLUGIN_FILENAMES
+
 ROOT = Path(__file__).resolve().parent.parent
 PLUGINS = ("blackhole_filter", "blackhole_recall", "blackhole_action", "blackhole_event")
-#: Logical plugin id -> source file at the repository root (plugins/ was flattened).
-PLUGIN_FILENAMES = {"blackhole_filter": "filter.py", "blackhole_recall": "tool.py",
-                    "blackhole_action": "action.py", "blackhole_event": "event.py"}
 
 
 def test_core_imports_without_open_webui(tmp_path):

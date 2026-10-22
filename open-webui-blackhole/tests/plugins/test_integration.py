@@ -24,9 +24,7 @@ from open_webui_blackhole.host import HostReplay
 from open_webui_blackhole.ledger import ChatState, SQLiteLedgerStore
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-#: Logical plugin id -> source file at the repository root (plugins/ was flattened).
-PLUGIN_FILENAMES = {"blackhole_filter": "filter.py", "blackhole_recall": "tool.py",
-                    "blackhole_action": "action.py", "blackhole_event": "event.py"}
+from conftest import PLUGIN_FILENAMES
 CHAT_ID = str(uuid.UUID(int=0xB1AC))
 USER = {"id": "user-1", "name": "Tester", "email": "t@example.com", "role": "user"}
 MODEL_ID = "provider/chat-model"
