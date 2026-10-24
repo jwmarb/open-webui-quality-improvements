@@ -1,3 +1,8 @@
+# OPTIONAL. Blackhole does not need a custom image: `python install.py` embeds the core
+# package in every plugin, so the stock ghcr.io/open-webui/open-webui image works as is.
+# This image is only needed with `python install.py --no-bundle` (INSTALL.md section 1);
+# bundled plugins also run on it, their embedded core taking precedence over the pip copy.
+#
 # Open WebUI 0.12.3 with the Blackhole core package installed into its backend Python.
 #
 #   docker build -t open-webui-blackhole:0.12.3 .

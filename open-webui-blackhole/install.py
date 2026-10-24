@@ -7,10 +7,10 @@ Creates (or updates in place):
   * the action  `blackhole_action`  (action.py), active and global
   * the event   `blackhole_event`   (event.py), active (its global state is left alone)
 
-This installer covers the four plugins only. The core package
-(`open_webui_blackhole`) is separate: it must be installed into the backend's
-Python, via the included Dockerfile image or `pip install` (see INSTALL.md).
-Without it, each plugin loads but does nothing and logs `core not available`.
+The core package (`open_webui_blackhole/`) is embedded into every uploaded
+plugin (see bootstrap.py), so a stock Open WebUI image works as is: no custom
+Docker build and no `pip install`. Pass --no-bundle to upload the plain plugin
+files instead, for an instance that has the package pip-installed.
 
     python install.py --base-url http://localhost:8080 --email admin@example.com --password '...'
 
@@ -30,6 +30,8 @@ Only Python's standard library is used.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import getpass
 import json
 import os
@@ -39,6 +41,7 @@ import ssl
 import sys
 import urllib.error
 import urllib.request
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parent
 
@@ -336,6 +339,67 @@ def read_source(source_dir: pathlib.Path, name: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+CORE_DIR = ROOT / "open_webui_blackhole" / "open_webui_blackhole"
+BOOTSTRAP = ROOT / "bootstrap.py"
+FUTURE_IMPORT = "from __future__ import annotations\n"
+
+
+def core_sources(core_dir: pathlib.Path = CORE_DIR) -> dict[str, str]:
+    """Module name -> source for every .py file of the core package (packages as `<pkg>.__init__`)."""
+    if not (core_dir / "__init__.py").is_file():
+        raise SystemExit(f"\n{core_dir} is not the core package (no __init__.py); run from a complete checkout.")
+    out = {}
+    for path in sorted(core_dir.rglob("*.py")):
+        rel = path.relative_to(core_dir.parent).with_suffix("")
+        out[".".join(rel.parts)] = path.read_text(encoding="utf-8")
+    return out
+
+
+def core_version(sources: dict[str, str]) -> tuple[int, ...]:
+    """`__version__` of the core as an int tuple, so a newer bundle is never replaced by an older one."""
+    match = re.search(r'^__version__\s*=\s*["\']([0-9.]+)', sources.get("open_webui_blackhole.__init__", ""), re.M)
+    if not match:
+        raise SystemExit("core package has no __version__ = \"X.Y.Z\" in __init__.py")
+    return tuple(int(p) for p in match.group(1).split(".") if p)
+
+
+def build_bundle(core_dir: pathlib.Path = CORE_DIR, bootstrap: pathlib.Path = BOOTSTRAP) -> str:
+    """The code block spliced into each plugin: the compressed core plus the import hook."""
+    sources = core_sources(core_dir)
+    hook = bootstrap.read_text(encoding="utf-8")
+    payload = json.dumps(sources, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    # The digest covers the hook too: a hook-only change must also replace the live package.
+    digest = hashlib.sha256(payload + b"\0" + hook.encode("utf-8")).hexdigest()[:16]
+    blob = base64.b85encode(zlib.compress(payload, 9)).decode("ascii")
+    # b85 never contains quotes, backslashes or spaces, so the blob is a safe one-line literal
+    # and Open WebUI's import rewriting (`from utils` -> ...) can never touch it.
+    return (f"_BLACKHOLE_BUNDLE_DIGEST = {digest!r}\n_BLACKHOLE_BUNDLE_VERSION = {core_version(sources)!r}\n"
+            f"_BLACKHOLE_BUNDLE = \"{blob}\"\n" + hook)
+
+
+_BLOB_LINE = re.compile(r'^_BLACKHOLE_BUNDLE = "[^"\n]*"$', re.M)
+
+
+def same_content(stored: str | None, desired: str) -> bool:
+    """Stored plugin equals what we would upload.
+
+    The compressed blob is ignored: zlib output can differ between machines (zlib-ng), while
+    the digest line (over the uncompressed sources and the hook) already pins what it holds.
+    """
+    if stored is None:
+        return False
+    desired = replace_imports(desired)
+    return stored == desired or _BLOB_LINE.sub("", stored) == _BLOB_LINE.sub("", desired)
+
+
+def bundle_plugin(source: str, bundle: str, name: str = "plugin") -> str:
+    """Insert the bundle right after the plugin's `from __future__` import (it must stay first)."""
+    if FUTURE_IMPORT not in source:
+        raise SystemExit(f"{name} has no `from __future__ import annotations` line to anchor the core bundle")
+    head, tail = source.split(FUTURE_IMPORT, 1)
+    return f"{head}{FUTURE_IMPORT}\n{bundle}\n{tail}"
+
+
 def _grant_key(grant: dict) -> tuple:
     return (grant.get("principal_type"), grant.get("principal_id"), grant.get("permission"))
 
@@ -378,7 +442,7 @@ def upsert_tool(api: Api, ids: Ids, content: str, public: bool) -> str:
     # Every user's request carries the tool id, so every user needs read access.
     grants = grants_to_send(existing.get("access_grants"), public)
     meta = dict(existing.get("meta") or {})
-    if (existing.get("content") == replace_imports(content) and existing.get("name") == TOOL_NAME
+    if (same_content(existing.get("content"), content) and existing.get("name") == TOOL_NAME
             and meta.get("description") == TOOL_DESCRIPTION and grants is None):
         report("tool", "unchanged", ids.tool)
         return "unchanged"
@@ -413,7 +477,7 @@ def upsert_function(api: Api, source: str, func_id: str, name: str, description:
         state = "created"
     else:
         meta = dict(existing.get("meta") or {})
-        if not (existing.get("content") == replace_imports(source) and existing.get("name") == name
+        if not (same_content(existing.get("content"), source) and existing.get("name") == name
                 and meta.get("description") == description):
             meta["description"] = description
             form = {"id": func_id, "name": name, "content": source, "meta": meta}
@@ -489,6 +553,12 @@ def parse_args(argv=None):
                          "Note: the core package's database tables are not prefixed, so a prefixed install "
                          "still shares Blackhole's ledger data; and every user gets a second set of "
                          "buttons and a second filter switch in each chat")
+    ap.add_argument("--no-bundle", action="store_true",
+                    help="upload the plugin files without the embedded core package (only for an instance "
+                         "that has `open_webui_blackhole` pip-installed in its backend)")
+    ap.add_argument("--export-dir", default=None,
+                    help="write the bundled plugin files to this directory for pasting in the Admin Panel, "
+                         "and exit without contacting any server")
     ap.add_argument("--uninstall", action="store_true",
                     help="delete the three functions and the tool (the core package and its tables stay)")
     return ap, ap.parse_args(argv)
@@ -568,6 +638,27 @@ def main(argv=None) -> int:
         action_source = read_source(source_dir, "action.py") if functions else None
         event_source = read_source(source_dir, "event.py") if functions else None
         tool_source = read_source(source_dir, "tool.py") if tool else None
+        if not args.no_bundle:
+            bundle = build_bundle()
+            filter_source, action_source, event_source, tool_source = (
+                bundle_plugin(src, bundle, name) if src is not None else None
+                for src, name in ((filter_source, "filter.py"), (action_source, "action.py"),
+                                  (event_source, "event.py"), (tool_source, "tool.py")))
+
+    if args.export_dir and args.uninstall:
+        ap.error("--export-dir writes files for pasting; it cannot be combined with --uninstall")
+    if args.export_dir:
+        out_dir = pathlib.Path(args.export_dir).expanduser()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for name, src in (("filter.py", filter_source), ("action.py", action_source),
+                          ("event.py", event_source), ("tool.py", tool_source)):
+            if src is not None:
+                (out_dir / name).write_text(src, encoding="utf-8")
+                report("file", "written", str(out_dir / name), f"({len(src)} bytes)")
+        print("\nPaste each file into the Admin Panel as described in INSTALL.md 2b."
+              + ("\n  --no-bundle: these files do NOT carry the core; they need it pip-installed (INSTALL.md 1)."
+                 if args.no_bundle else ""))
+        return 0
 
     api = authenticate(ap, args)
     public = not args.private
@@ -577,9 +668,9 @@ def main(argv=None) -> int:
         uninstall(api, ids, functions=functions, tool=tool)
         print(
             "\nDone. The Blackhole plugins are removed from this instance.\n"
-            "  The core package and the blackhole_* database tables are not touched:\n"
-            "  `pip uninstall open-webui-blackhole` (or go back to the stock image) and drop the\n"
-            "  tables when you are sure no instance will use them (see INSTALL.md)."
+            "  The blackhole_* database tables are not touched: drop them when you are sure no\n"
+            "  instance will use them (see INSTALL.md). The embedded core is gone once the server\n"
+            "  restarts; a pip-installed copy, if you made one, stays until `pip uninstall`."
         )
         return 0
 
@@ -596,8 +687,11 @@ def main(argv=None) -> int:
 
     print(
         "\nDone. Blackhole is installed on this instance.\n"
-        "  1. The core package must be in the backend's Python (the Dockerfile image, or\n"
-        "     `pip install`); without it every plugin logs `core not available` and does nothing.\n"
+        + ("  1. The core package is embedded in the plugins: nothing to install in the backend.\n"
+           if not args.no_bundle else
+           "  1. --no-bundle: the core package must be pip-installed in the backend's Python;\n"
+           "     without it every plugin logs `core not available` and does nothing.\n") +
+        
         "  2. The filter is a per-chat switch: it is global now, so its toggle appears in every\n"
         "     chat's input area. Turn it on per chat, or tick it under a model's Default Filters.\n"
         "  3. Attach blackhole_recall per model (Workspace -> Models -> Tools) or per chat (+ menu).\n"

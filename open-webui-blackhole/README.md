@@ -53,10 +53,13 @@ Everything goes through Open WebUI's own database: the stored conversation is re
 
 ## How to Install ⚡
 
-Both routes need the **core package in the Open WebUI backend's Python** first — the included `Dockerfile` image, or `pip install` into the backend (see **[INSTALL.md](INSTALL.md)** §1). Without it, every plugin loads but does nothing and logs `core not available`. Then:
+Works on the **stock Open WebUI image**: no custom Docker build, no `pip install` on the server.
 
-1. **`install.py` (API installer, recommended):** `python install.py --token <admin-jwt>` — uploads the four plugins via the Open WebUI HTTP API and sets the correct toggles. No Admin Panel pasting required. See **[INSTALL.md](INSTALL.md)** §2 for flags.
-2. **Paste into the UI:** add the four plugin files in the Admin Panel / Workspace, and switch the functions on (Filter and Action also made *Global*). See **[INSTALL.md](INSTALL.md)** §2.
+```sh
+python install.py --base-url https://chat.example.com --token <admin-jwt>
+```
+
+The installer uploads the four plugins via the Open WebUI HTTP API and sets the correct toggles. It embeds the core package (`open_webui_blackhole/`, compressed, about 130 KB) into each plugin, together with a small import hook (`bootstrap.py`). Whichever plugin loads first makes the package importable, and the others share that copy. Re-running after an upgrade replaces it in place, with no restart. See **[INSTALL.md](INSTALL.md)** for flags, the manual route, and the optional pip-installed setup (`--no-bundle`).
 
 ## Configuration 🔧
 
@@ -83,8 +86,9 @@ All settings live in the **Filter's** settings (Valves). The other plugins read 
 - 🔁 **Turn off Open WebUI's built-in context compaction** (`chat.context_compaction.enable`) when Blackhole is on, so that only one compactor runs.
 - 🧭 **`#N` numbering follows Open WebUI 0.12.3's message replay.** A future Open WebUI change to that replay could move references by a message or two.
 - 🧮 **Token counts are estimates** (`characters / 4`), so CJK-heavy chats can run over budget.
-- 🧵 **One server process per database:** memory runs are de-duplicated within a process, not across several servers sharing one database.
+- 🧵 **One server process per database:** memory runs are de-duplicated within a process (including across a core upgrade, which keeps the in-flight set), not across several servers sharing one database.
 - ⚙️ **Settings show up for the Tool and the Action** only after the Filter has run once in some chat.
+- 📦 **Each plugin is about 145 KB** because it carries the core. Edit the core in `open_webui_blackhole/` and re-run `install.py`, not inside the Admin Panel's code editor.
 
 ## Testing 🧪
 
@@ -95,7 +99,7 @@ cd open_webui_blackhole && python -m mypy open_webui_blackhole
 python -m mypy --config-file pyproject.toml ../filter.py ../tool.py ../action.py ../event.py
 ```
 
-Or simply `./run_tests.sh`.
+Or simply `./run_tests.sh`. `python tests/live_smoke.py --base-url URL --token JWT --model MODEL` checks a real instance end to end: compaction, memory, recall and the buttons.
 
 The tests run without Open WebUI installed. The parts of Open WebUI they depend on are reproduced from the 0.12.3 source, and `tests/plugins/test_integration.py` runs the full Filter → memory → recall → button → deletion flow.
 

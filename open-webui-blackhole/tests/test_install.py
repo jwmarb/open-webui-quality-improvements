@@ -18,6 +18,7 @@ import json
 import os
 import pytest
 import pathlib
+import re
 import shutil
 import ssl
 import subprocess
@@ -204,7 +205,9 @@ def run(url, *args, source_dir=None) -> tuple[int, str]:
 
 
 def sources() -> dict[str, str]:
-    return {name: (ROOT / name).read_text(encoding="utf-8")
+    """What the installer uploads by default: each plugin with the core bundle embedded."""
+    bundle = inst.build_bundle()
+    return {name: inst.bundle_plugin((ROOT / name).read_text(encoding="utf-8"), bundle)
             for name in ("filter.py", "tool.py", "action.py", "event.py")}
 
 
@@ -304,7 +307,7 @@ def test_partial_and_toggles() -> None:
                                                "type": "filter", "meta": {"description": "old"},
                                                "is_active": False, "is_global": True}
         state.functions["blackhole_event"] = {"id": "blackhole_event", "name": inst.EVENT_NAME,
-                                              "content": stored((ROOT / "event.py").read_text(encoding="utf-8")),
+                                              "content": stored(sources()["event.py"]),
                                               "type": "filter", "meta": {"description": inst.EVENT_DESCRIPTION},
                                               "is_active": True, "is_global": False}
         code, out = run(url, "--token", ADMIN_JWT)
@@ -389,7 +392,7 @@ def test_uninstall() -> None:
             "/api/v1/functions/id/blackhole_action/delete",
             "/api/v1/functions/id/blackhole_event/delete",
             "/api/v1/tools/id/blackhole_recall/delete"])
-        assert "core package" in out, "uninstall says the core package stays"
+        assert "blackhole_* database tables are not touched" in out, "uninstall says the tables stay"
         # idempotent, missing resources reported absent
         before = len(state.writes())
         code, out = run(url, "--token", ADMIN_JWT, "--uninstall")
@@ -508,3 +511,136 @@ def test_installer_is_stdlib_only() -> None:
 
 def test_plugins_directory_is_gone() -> None:
     assert not (ROOT / "plugins").exists(), "the source plugins/ directory should be flattened"
+
+
+# --------------------------------------------------------------------------- core bundle
+
+def test_export_dir_writes_bundled_files_offline(tmp_path) -> None:
+    code, out = run("http://127.0.0.1:9", "--export-dir", str(tmp_path))  # nothing listens: must not connect
+    assert code == 0, out
+    src = sources()
+    for name in ("filter.py", "tool.py", "action.py", "event.py"):
+        assert (tmp_path / name).read_text(encoding="utf-8") == src[name]
+
+
+def test_no_bundle_uploads_plain_files() -> None:
+    with fake_server() as (state, url):
+        code, out = run(url, "--token", ADMIN_JWT, "--no-bundle")
+        assert code == 0, out
+        assert state.tools["blackhole_recall"]["content"] == stored((ROOT / "tool.py").read_text(encoding="utf-8"))
+        assert "pip-installed" in out
+
+
+def test_bundle_is_deterministic_and_covers_the_package() -> None:
+    a, b = inst.build_bundle(), inst.build_bundle()
+    assert a == b, "same checkout -> same bundle (keeps re-installs `unchanged`)"
+    names = set(inst.core_sources())
+    assert {"open_webui_blackhole.__init__", "open_webui_blackhole.host", "open_webui_blackhole.om.runtime",
+            "open_webui_blackhole.om.agents.__init__", "open_webui_blackhole.compile.__init__"} <= names
+    assert inst.replace_imports(a) == a, "Open WebUI's import rewrite must not alter the bundle"
+
+
+BUNDLE_PROBE = r"""
+import asyncio, base64, hashlib, importlib.util, json, sys, types, zlib
+sys.modules['open_webui'] = None          # no host: the plain-import fallback paths
+class _NoInstalledCore:                   # hide any pip/editable install, like a stock image
+    def find_spec(self, name, path=None, target=None):
+        if name.split('.')[0] == 'open_webui_blackhole' and not any(hasattr(f, 'blackhole_bundle') for f in sys.meta_path):
+            raise ImportError('not installed')
+sys.meta_path.insert(0, _NoInstalledCore())
+root = sys.argv[2]
+spec = importlib.util.spec_from_file_location('inst', sys.argv[1]); inst = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(inst)
+bundle = inst.build_bundle()
+try:
+    import open_webui_blackhole  # noqa: F401
+    raise SystemExit('core importable before the bundle: the probe is not isolated')
+except ImportError:
+    pass
+
+def load(name, bundle_text, kind='function'):
+    src = inst.replace_imports(inst.bundle_plugin(open(root + '/' + name).read(), bundle_text, name))
+    m = types.ModuleType(kind + '_' + name)     # what Open WebUI's loader does: exec into a fresh module
+    exec(compile(src, name, 'exec'), m.__dict__)
+    return m
+
+def alt_bundle(digest, version, mutate=None):
+    sources = inst.core_sources()
+    if mutate:
+        mutate(sources)
+    blob = base64.b85encode(zlib.compress(json.dumps(sources, sort_keys=True).encode())).decode()
+    return (f"_BLACKHOLE_BUNDLE_DIGEST = {digest!r}\n_BLACKHOLE_BUNDLE_VERSION = {version!r}\n"
+            f'_BLACKHOLE_BUNDLE = "{blob}"\n' + open(root + '/bootstrap.py').read())
+
+out = {}
+mods = {n: load(n, bundle, 'tool' if n == 'tool.py' else 'function') for n in ('filter.py', 'tool.py', 'action.py', 'event.py')}
+pkg = sys.modules['open_webui_blackhole']; host = sys.modules['open_webui_blackhole.host']
+runtime = sys.modules['open_webui_blackhole.om.runtime']
+out['core'] = all(m._CORE for m in mods.values())
+out['one_task_set'] = mods['filter.py']._TASKS is host.BACKGROUND_TASKS
+out['origin'] = pkg.__spec__.origin.startswith('<blackhole-bundle>')
+out['version'] = pkg.__version__
+out['no_inherited_future'] = 'annotations' not in vars(pkg)  # __init__ has no __future__ import of its own
+src = inst.bundle_plugin(open(root + '/filter.py').read(), bundle)
+out['frontmatter_title'] = src.startswith('\"\"\"\ntitle: Blackhole\n')
+live = pkg.__blackhole_bundle__
+v = tuple(pkg.__blackhole_bundle_version__)
+
+# 1. a broken newer bundle: old package and finder restored, and the plugin still loads (no-op).
+def boom(srcs): srcs['open_webui_blackhole.om.runtime'] += '\nraise RuntimeError("bad core")\n'
+broken = load('filter.py', alt_bundle('broken', v + (1,), boom))
+out['broken_restored'] = sys.modules['open_webui_blackhole'] is pkg and sys.modules['open_webui_blackhole.host'] is host \
+    and pkg.__blackhole_bundle__ == live and sum(hasattr(f, 'blackhole_bundle') for f in sys.meta_path) == 1
+out['broken_plugin_loads_as_noop'] = broken._CORE is True  # it imports the restored, working core
+
+# 2. an older bundle loading later never replaces the newer one.
+load('tool.py', alt_bundle('older', (0, 0, 1)), 'tool')
+out['downgrade_refused'] = sys.modules['open_webui_blackhole'] is pkg
+
+# 3. upgrade: replaced in place, live tasks and the in-flight guard carried over.
+async def upgrade():
+    t = asyncio.create_task(asyncio.sleep(0.2)); host.BACKGROUND_TASKS.add(t)
+    runtime._DEFAULT_GUARD.begin('chat-1')
+    load('filter.py', alt_bundle('newer', v + (1,)))
+    new_host = sys.modules['open_webui_blackhole.host']; new_rt = sys.modules['open_webui_blackhole.om.runtime']
+    out['replaced'] = new_host is not host and sys.modules['open_webui_blackhole'].__blackhole_bundle__ == 'newer'
+    out['task_carried'] = t in new_host.BACKGROUND_TASKS
+    out['guard_shared'] = new_rt._DEFAULT_GUARD.begin('chat-1') is False  # still claimed by the old generation
+    runtime._DEFAULT_GUARD.end('chat-1')
+    out['guard_release_seen'] = new_rt._DEFAULT_GUARD.begin('chat-1') is True
+    await t
+asyncio.run(upgrade())
+print(json.dumps(out))
+"""
+
+
+def test_bundled_plugins_load_without_the_package_installed(tmp_path) -> None:
+    """Fresh interpreter, no core on the path: bundled plugins work, and swaps are safe."""
+    result = subprocess.run([sys.executable, "-I", "-c", BUNDLE_PROBE, str(ROOT / "install.py"), str(ROOT)],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr[-3000:]
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out == {"core": True, "one_task_set": True, "origin": True, "version": "0.1.0", "no_inherited_future": True,
+                   "frontmatter_title": True, "broken_restored": True, "broken_plugin_loads_as_noop": True,
+                   "downgrade_refused": True, "replaced": True, "task_carried": True, "guard_shared": True,
+                   "guard_release_seen": True}, out
+
+
+def test_hook_change_changes_the_digest(tmp_path) -> None:
+    hook = tmp_path / "bootstrap.py"
+    hook.write_text(inst.BOOTSTRAP.read_text(encoding="utf-8") + "\n# tweak\n", encoding="utf-8")
+    digest = lambda b: b.split("\n", 1)[0]
+    assert digest(inst.build_bundle(bootstrap=hook)) != digest(inst.build_bundle())
+
+
+def test_unchanged_check_ignores_blob_recompression() -> None:
+    desired = sources()["tool.py"]
+    recompressed = re.sub(r'^_BLACKHOLE_BUNDLE = "[^"]*"$', '_BLACKHOLE_BUNDLE = "OTHERZLIB"', desired, flags=re.M)
+    assert inst.same_content(inst.replace_imports(recompressed), desired)
+    tampered = recompressed.replace("_BLACKHOLE_BUNDLE_DIGEST = '", "_BLACKHOLE_BUNDLE_DIGEST = 'x", 1)
+    assert not inst.same_content(inst.replace_imports(tampered), desired), "a digest change is a real change"
+
+
+def test_export_dir_rejects_uninstall(tmp_path) -> None:
+    with pytest.raises(SystemExit):
+        run("http://127.0.0.1:9", "--export-dir", str(tmp_path), "--uninstall")

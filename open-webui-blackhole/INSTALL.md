@@ -2,43 +2,35 @@
 
 These steps install the blackhole plugins on **Open WebUI 0.12.3**, the version the host contracts were checked against. Other versions may work, but they are not verified.
 
-Blackhole has two parts, and both are required:
+Blackhole is four plugin files (`filter.py`, `tool.py`, `action.py`, `event.py`) plus a core package (`open_webui_blackhole/`) that they share. **You do not install the core on the server.** `install.py` embeds it, compressed, into every plugin it uploads, together with a small import hook (`bootstrap.py`). So the **stock `ghcr.io/open-webui/open-webui` image works as is**: no custom Docker build, no `pip install`, no restart.
 
-1. **The core package**, `open_webui_blackhole/`, installed into the **same Python that runs the Open WebUI backend**.
-2. **Four plugin files**, `filter.py`, `tool.py`, `action.py`, `event.py` at the repository root, uploaded to the Open WebUI instance. Each one imports the core package. Without the package, each plugin loads but does nothing, and logs `core not available` at warning level.
+How the hook works: when Open WebUI loads the first Blackhole plugin, the hook registers the embedded sources as the `open_webui_blackhole` package. The other plugins find it already loaded and share that copy, so there is one background-task set and one table registration. When you re-run the installer after an upgrade, the plugins carry a different bundle digest. The first one to load replaces the old package in memory (in-flight memory runs are kept), so the new core is live without a restart.
 
-The plugin files' frontmatter cannot install the core, because it is not on PyPI. Use one of the routes below.
+The core needs only the standard library plus `httpx`, which Open WebUI already ships. Open WebUI's `regex` package is used when present, to time-limit regex patterns the model sends to `blackhole_recall`.
 
-## 1. Install the core package
+## 1. Optional: a pip-installed core (`--no-bundle`)
 
-### Option A: custom image (recommended, survives container rebuilds)
+Skip this unless you want the core outside the plugins, for example to share one copy with other code. Then install the package into the backend's Python and upload the plain files:
 
-From the repository root:
+**Either** build the image (stock image + the package):
 
 ```sh
 docker build -t open-webui-blackhole:0.12.3 .
-docker run -d -p 3000:8080 -v open-webui:/app/backend/data --name open-webui open-webui-blackhole:0.12.3
 ```
 
-The `Dockerfile` starts `FROM ghcr.io/open-webui/open-webui:v0.12.3`, runs `pip install` on the package, and checks that it imports. Keep your existing `-v` data volume and environment flags. Only the image name changes.
-
-### Option B: pip into a running container (lost when the container is recreated)
+**or** pip-install into a running container (lost when the container is recreated):
 
 ```sh
 docker cp open_webui_blackhole open-webui:/tmp/open_webui_blackhole
 docker exec open-webui pip install --no-cache-dir /tmp/open_webui_blackhole
-docker restart open-webui
+docker restart open-webui   # plugins already loaded without the core only re-import on restart
 ```
 
-For a non-Docker install, activate the Open WebUI backend's virtualenv and run `pip install ./open_webui_blackhole`.
+Then upload the plain files: `python install.py --token <admin-jwt> --no-bundle`.
 
-**Check it.** This command should print `0.1.0`:
+Without the package, plain (`--no-bundle`) plugins load but do nothing and log `core not available`. If both a pip copy and a bundled plugin are present, the bundled core replaces the pip copy in memory.
 
-```sh
-docker exec open-webui python -c "import open_webui_blackhole as b; print(b.__version__)"
-```
-
-The core needs only the standard library plus `httpx`, which Open WebUI already ships. Open WebUI's `regex` package is used when present, to time-limit regex patterns the model sends to `blackhole_recall`.
+**Mixed versions.** Install all four plugins from the same checkout. If they carry different bundles (a `--tool-only` run from a newer checkout, or a stale file pasted by hand), the **newest core version** wins and older plugins log `keeping core bundle ...; re-run install.py`. Bundles with the same version but different contents replace each other in load order, so re-run the full installer to align them.
 
 ## 2. Add the four plugins
 
@@ -50,7 +42,7 @@ Two routes:
 python install.py --token <admin-jwt>
 ```
 
-This uploads all four plugins via the Open WebUI HTTP API, sets the correct toggles (Filter and Action active + global, Event active-only), and grants public read access to the tool. Idempotent: re-running reports `unchanged` and makes no changes.
+This uploads all four plugins, each with the core embedded, via the Open WebUI HTTP API, sets the correct toggles (Filter and Action active + global, Event active-only), and grants public read access to the tool. Idempotent: re-running reports `unchanged` and makes no changes.
 
 Useful flags:
 
@@ -64,7 +56,8 @@ Useful flags:
 | `--tool-only` | Install only the recall tool, skip the functions |
 | `--private` | Do not grant public read access (single-user instances) |
 | `--id-prefix t_` | Prefix every resource id (side-by-side test install) |
-| `--uninstall` | Delete the three functions and the tool (core package stays) |
+| `--no-bundle` | Upload the plain plugin files, without the embedded core (needs §1) |
+| `--uninstall` | Delete the three functions and the tool |
 | `--source-dir DIR` | Read plugin sources from DIR instead of beside install.py |
 | `--ca-bundle FILE` | Trust an extra CA bundle for TLS verification |
 | `--insecure` | Skip TLS verification (self-signed instance on a trusted network) |
@@ -72,6 +65,12 @@ Useful flags:
 Credentials may also come from environment variables or a `.env` file (see `.env.example`). An admin account is required.
 
 ### 2b. Paste into the Admin Panel
+
+The plain files in the repository do **not** carry the core. Pasting them works only with a pip-installed core (§1). To paste on a stock image, export the bundled versions first and paste those instead:
+
+```sh
+python install.py --export-dir bundled/      # writes bundled/filter.py, tool.py, action.py, event.py
+```
 
 Paste each file's whole content into a new function or tool, using the id shown. The id becomes part of the button and tool names.
 
@@ -112,7 +111,7 @@ All settings are the **Filter's** Valves (Admin Panel → Functions → `blackho
 
 ## 5. Acceptance checklist (run once, in a throwaway chat)
 
-1. **Plugins loaded.** Admin Panel → Functions shows the three functions active, and Workspace → Tools shows `blackhole_recall`. The server log has no `core not available` warning.
+1. **Plugins loaded.** Admin Panel → Functions shows the three functions active, and Workspace → Tools shows `blackhole_recall`. The server log has no `core not available` or `core bundle failed to load` warning.
 2. **No compaction below the threshold.** With the Filter on for a short chat, answers behave normally. *Settings* shows your values once the Filter has run.
 3. **Compaction past the threshold.** Lower `compact_after_tokens` to about `3000`, or click **Compact now**, then send a message. The reply is still coherent. The stored chat in the UI is unchanged, and the full history is still shown.
 4. **Memory.** After a few long answers, with at least `observer_threshold_tokens` of new text, click **Memory view**. A panel under the message lists observations with 12-character ids.
@@ -124,5 +123,5 @@ All settings are the **Filter's** Valves (Admin Panel → Functions → `blackho
 ## Uninstall
 
 1. `python install.py --token <admin-jwt> --uninstall` — deletes the three functions and the tool via the API. (Or delete them by hand: the three functions under Admin Panel → Functions, the tool under Workspace → Tools.)
-2. Run `pip uninstall open-webui-blackhole`, or go back to the stock image.
+2. The embedded core leaves memory at the next server restart. If you also pip-installed it (§1), run `pip uninstall open-webui-blackhole`.
 3. The three `blackhole_*` tables can then be dropped.

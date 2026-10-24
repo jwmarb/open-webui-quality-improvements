@@ -33,7 +33,7 @@ Out of the box, an Open WebUI model answers in markdown, does all the work in on
 
 - A running [Open WebUI](https://github.com/open-webui/open-webui) instance. Subagents and Blackhole target **0.12.3**, because they use Open WebUI's internals.
 - An **admin** credential for that instance: email and password, a JWT, or an API key (`sk-...`).
-- [Python](https://www.python.org/) 3 on the machine you install from. The installers use only the standard library, so there's nothing to `pip install` (Blackhole's core package is the one exception — it goes into the backend's Python, see §5).
+- [Python](https://www.python.org/) 3 on the machine you install from. The installers use only the standard library, so there's nothing to `pip install`, on your machine or on the server.
 - [Git](https://git-scm.com/) to clone this repository.
 - A model with **native tool calling**, for the best results with each extension.
 
@@ -97,14 +97,12 @@ Optional: turn on **Settings → Interface → iframe Sandbox Allow Same Origin*
 
 ```sh
 cd open-webui-blackhole
-# 1. the core package, into the backend's Python — the Docker image below, or `pip install` into the backend (INSTALL.md §1)
-docker build -t open-webui-blackhole:0.12.3 .   # if you are not running the stock image
-# 2. the four plugins, via the API
+# the four plugins, each carrying the core package: works on the stock Open WebUI image
 python install.py --base-url https://chat.example.com --email admin@example.com
 cd ..
 ```
 
-This creates the `blackhole_filter`, `blackhole_action` and `blackhole_event` functions and the `blackhole_recall` tool via the API. The Filter and Action are made active and global; the Event just needs to be on. Turn off Open WebUI's built-in context compaction so only one compactor runs.
+This creates the `blackhole_filter`, `blackhole_action` and `blackhole_event` functions and the `blackhole_recall` tool via the API. Each plugin carries Blackhole's core package inside it, so no custom Docker image and no `pip install` on the server are needed. The Filter and Action are made active and global; the Event just needs to be on. Turn off Open WebUI's built-in context compaction so only one compactor runs.
 
 **Try it:** start a long chat, switch the Blackhole filter on in the chat's input area, then click **Compact now** in the message actions. The reply is still coherent, and *Memory view* shows the observational ledger. `blackhole_recall` lets the model search the full raw history.
 

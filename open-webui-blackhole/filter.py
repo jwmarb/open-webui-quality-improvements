@@ -40,7 +40,7 @@ try:
     )
 
     _CORE = True
-except ImportError:
+except Exception:  # missing OR broken core: the plugin still loads and is a no-op
     _CORE = False
 
 log = logging.getLogger("blackhole_filter")
