@@ -119,7 +119,7 @@ Then, optionally, enable **Settings → Interface → iframe Sandbox Allow Same 
 | Agent | Callable by | Builtin tools | Role |
 | --- | --- | --- | --- |
 | `researcher` | your model | web search, knowledge, files, chats, time | Read-only research brief |
-| `worker` | your model | + code interpreter, notes | Does one task, has it reviewed |
+| `worker` | your model | + code interpreter (jupyter engine only), notes | Does one task, has it reviewed |
 | `reviewer` | `worker` | web search, knowledge, files, time | Independent review by severity |
 | `healthcheck` | the runtime only | none | Diagnoses a stalled or answerless run |
 
