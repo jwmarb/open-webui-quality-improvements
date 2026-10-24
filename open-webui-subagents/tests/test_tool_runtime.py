@@ -36,6 +36,7 @@ def agent_model(name, callable_by=None, fallbacks=None, prompt=None):
     return {"id": f"subagent-{name}", "base_model_id": "base",
             "params": {"system": (prompt or RESULT_PROMPT).format(name=name)},
             "meta": {"toolIds": ["subagents", "extra_tool"], "skillIds": ["sk"], "filterIds": ["fl"],
+                     "builtinTools": {"web_search": name == "researcher", "image_generation": False, "memory": False},
                      "subagent": {"enabled": True, "callable_by": callable_by or [], "fallback_models": fallbacks or []}}}
 
 
@@ -60,6 +61,14 @@ class FakeEffects:
         self.wakes: list[str] = []
         self.stopped: list[str] = []
         self.tasks: dict[str, asyncio.Task] = {}
+        self.embeds: dict[tuple, list] = {}
+        self.ci_engine = ""
+
+    async def code_interpreter_engine(self):
+        return self.ci_engine
+
+    async def message_embeds(self, chat_id, message_id):
+        return list(self.embeds.get((chat_id, message_id), []))
 
     # parent chat setup
     def add_parent(self, chat_id="parent", user_id="u1"):
@@ -116,8 +125,8 @@ class FakeEffects:
     async def retarget_turn(self, child_chat_id, assistant_id, model_id):
         self._msgs(child_chat_id)[assistant_id].update({"content": "", "error": None, "done": False})
 
-    async def run_turn(self, rec, model_id, um, am, messages, tool_ids, skill_ids, filter_ids, max_iterations, system_prompt=""):
-        self.calls.append({"run": rec.run_id, "model": model_id, "tool_ids": tool_ids, "skill_ids": skill_ids,
+    async def run_turn(self, rec, model_id, um, am, messages, tool_ids, skill_ids, filter_ids, max_iterations, system_prompt="", features=None):
+        self.calls.append({"features": dict(features or {}), "run": rec.run_id, "model": model_id, "tool_ids": tool_ids, "skill_ids": skill_ids,
                            "filter_ids": filter_ids, "prompt": messages[-1]["content"], "n_messages": len(messages), "system": system_prompt})
         self.active.add(rec.child_chat_id)
         try:
@@ -213,6 +222,7 @@ async def scenario_basic():
     c = fx.calls[0]
     check("turn: preset model + explicit tool/skill/filter ids", c["model"] == "subagent-researcher" and
           c["tool_ids"] == ["subagents", "extra_tool"] and c["skill_ids"] == ["sk"] and c["filter_ids"] == ["fl"], c)
+    check("turn: enabled web_search builtin turns the web_search feature on", c["features"] == {"web_search": True}, c)
     check("done: status + clean answer", rec.status == "done" and rec.answered and rec.salvaged_from is None)
     check("done: persisted to the child chat", fx.chats[rec.child_chat_id].meta["subagent_run"]["status"] == "done")
     check("wake: exactly one briefing and one wake", len(fx.briefings) == 1 and fx.wakes == ["parent"], fx.briefings)
@@ -524,12 +534,42 @@ async def scenario_ownership_and_tools_surface():
 
         async def emitter(ev):
             emitted.append(ev)
+            d = ev.get("data") or {}  # mirror OWUI's save: replace, else prepend to what is stored
+            key = ("parent", "a0")
+            fx.embeds[key] = list(d["embeds"]) if d.get("replace") else [*d["embeds"], *fx.embeds.get(key, [])]
+        fx.embeds[("parent", "a0")] = ["<iframe>other tool</iframe>"]
         out = json.loads(await tools.subagent("researcher", "Find X", __request__=Req(), __user__={"id": "u1"},
                                               __metadata__={"model_id": "base"}, __chat_id__="parent", __message_id__="a0",
                                               __event_emitter__=emitter))
         rt.ledger.window = 0.05
         check("tool: dispatched JSON with run id and session", out["status"] == "dispatched" and out["session"].startswith("/c/") and "Do NOT wait" in out["note"])
         check("tool: panel emitted as an embeds event", emitted and emitted[0]["type"] == "embeds" and out["run_id"] in emitted[0]["data"]["embeds"][0])
+        check("tool: panel replaces instead of stacking, keeping other tools' embeds",
+              emitted[0]["data"].get("replace") is True and len(emitted[0]["data"]["embeds"]) == 2
+              and emitted[0]["data"]["embeds"][1] == "<iframe>other tool</iframe>", emitted[0]["data"])
+        out2 = json.loads(await tools.subagent("researcher", "Find Y", __request__=Req(), __user__={"id": "u1"},
+                                               __metadata__={"model_id": "base"}, __chat_id__="parent", __message_id__="a0",
+                                               __event_emitter__=emitter))
+        last = emitted[-1]["data"]
+        check("tool: second spawn from the same message updates the one panel with both runs",
+              last.get("replace") is True and len(last["embeds"]) == 2 and out["run_id"] in last["embeds"][0] and out2["run_id"] in last["embeds"][0]
+              and fx.embeds[("parent", "a0")] == last["embeds"], last)
+        check("tool: panel is scoped to its runs so the live refresh does not pull in the whole chat",
+              f'"scope": ["{out["run_id"]}", "{out2["run_id"]}"]' in last["embeds"][0])
+        await settle(rt, fx)
+        out3 = json.loads(await tools.subagent("researcher", "Find Z", __request__=Req(), __user__={"id": "u1"},
+                                               __metadata__={"model_id": "base"}, __chat_id__="parent", __message_id__="a1",
+                                               __event_emitter__=emitter))
+        page3 = emitted[-1]["data"]["embeds"][0]
+        check("tool: a new message's panel omits finished runs from other messages",
+              out3["run_id"] in page3 and out["run_id"] not in page3 and out2["run_id"] not in page3)
+        await settle(rt, fx)
+        out4 = json.loads(await tools.subagent("researcher", "Find W", __request__=Req(), __user__={"id": "u1"},
+                                               __metadata__={"model_id": "base"}, __chat_id__="parent", __message_id__="a0",
+                                               __event_emitter__=emitter))
+        page4 = emitted[-1]["data"]["embeds"][0]
+        check("tool: finished runs from the same message stay on its panel",
+              all(r in page4 for r in (out["run_id"], out2["run_id"], out4["run_id"])) and out3["run_id"] not in page4)
         await settle(rt, fx)
         lst = await tools.subagent_tasks("list", __request__=Req(), __user__={"id": "u1"}, __chat_id__="parent")
         check("tool: list shows the run", out["run_id"] in lst and "done" in lst, lst)

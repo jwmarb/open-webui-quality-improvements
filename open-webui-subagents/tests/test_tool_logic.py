@@ -44,6 +44,17 @@ for bad, label in [({"id": "x", "meta": {}}, "no marker"),
 a = T.parse_agent_definition({"id": "plain-model", "meta": {"subagent": {"enabled": True, "callable_by": "Worker, any"}}})
 check("marker: comma string callable_by is lower-cased list", a.callable_by == ["worker", "any"], a.callable_by)
 check("marker: non-prefixed id keeps its name", a.name == "plain-model")
+r = T.parse_agent_definition({"id": "subagent-researcher", "meta": {"subagent": {"enabled": True},
+    "builtinTools": {"web_search": True, "knowledge": True, "image_generation": False, "memory": "yes"}}})
+check("features: enabled web_search builtin requests the web_search feature", T.agent_features(r).get("web_search") is True, T.agent_features(r))
+check("features: explicit false is honoured", "image_generation" not in T.agent_features(r))
+check("features: a missing builtinTools key counts as enabled, as in Open WebUI",
+      T.agent_features(a) == {"web_search": True, "image_generation": True, "memory": True}, T.agent_features(a))
+check("features: code_interpreter only with the jupyter engine",
+      "code_interpreter" not in T.agent_features(a, "pyodide") and T.agent_features(a, "jupyter").get("code_interpreter") is True)
+leg = T.parse_agent_definition({"id": "legacy-agent", "params": {"function_calling": "legacy"}, "meta": {"subagent": {"enabled": True}}})
+check("features: legacy function calling requests none (they would force per-turn handlers)", T.agent_features(leg, "jupyter") == {})
+check("panel: viewer html is recognised as our embed", T.is_panel_embed(T.render_viewer_html([], "p", 0.0)) and not T.is_panel_embed("<html>x</html>"))
 
 agents = [agent("researcher"), agent("worker"), agent("reviewer", ["worker"]), agent("healthcheck"), agent("pub", ["any"])]
 check("find_agent: by short name", T.find_agent(agents, "reviewer").model_id == "subagent-reviewer")

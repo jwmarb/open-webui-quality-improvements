@@ -88,6 +88,35 @@ class AgentDefinition:
     skill_ids: list[str] = field(default_factory=list)
     filter_ids: list[str] = field(default_factory=list)
     base_model_id: str = ""
+    builtin_tools: dict = field(default_factory=dict)
+    function_calling: str = ""
+
+
+# Builtin categories Open WebUI only exposes when the request also turns the matching feature on
+# (utils/tools.py checks `features.get(...)`). code_interpreter is added only for the jupyter engine:
+# like the built-in delegate (utils/subagents.py), a background run cannot drive the browser pyodide engine.
+FEATURE_GATED_BUILTINS = ("web_search", "image_generation", "memory")
+
+
+def agent_features(agent: "AgentDefinition", code_interpreter_engine: str = "") -> dict:
+    """Features to request for a child turn so the agent's enabled builtin tools are actually offered.
+
+    A category missing from meta.builtinTools counts as enabled, as in Open WebUI. In legacy function
+    calling these features would instead run per-turn handlers (a forced search / image every turn), so none
+    are requested there.
+    """
+    if agent.function_calling == "legacy":
+        return {}
+    bt = agent.builtin_tools or {}
+    on = lambda k: bt.get(k, True) is not False
+    feats = {k: True for k in FEATURE_GATED_BUILTINS if on(k)}
+    if code_interpreter_engine == "jupyter" and on("code_interpreter"):
+        feats["code_interpreter"] = True
+    return feats
+
+
+def _bool_map(value) -> dict:
+    return {str(k): v for k, v in value.items()} if isinstance(value, dict) else {}
 
 
 def _str_list(value) -> list[str]:
@@ -122,6 +151,8 @@ def parse_agent_definition(model: dict) -> Optional[AgentDefinition]:
             skill_ids=_str_list(meta.get("skillIds")),
             filter_ids=_str_list(meta.get("filterIds")),
             base_model_id=str(model.get("base_model_id") or ""),
+            builtin_tools=_bool_map(meta.get("builtinTools")),
+            function_calling=str(params.get("function_calling") or "") if isinstance(params, dict) else "",
         )
     except Exception:
         return None
@@ -699,6 +730,9 @@ _VIEWER_JS = r"""
 """
 
 
+PANEL_DATA_ID = "sa-data"  # also read by _VIEWER_JS; marks an embed as our panel
+
+
 def render_viewer_html(runs: list[RunRecord], parent_chat_id: str, now: float, *, refresh_seconds: int = 3,
                        scope: Optional[list[str]] = None, title: str = "Subagents") -> str:
     payload = {"parent": parent_chat_id, "refresh": refresh_seconds, "scope": scope, "at": now,
@@ -716,7 +750,7 @@ def render_viewer_html(runs: list[RunRecord], parent_chat_id: str, now: float, *
         f"<div class=sa><h1>{html.escape(title)} <span id=sa-count></span></h1><div id=sa-rows>{noscript_rows}</div>"
         "<div id=sa-hint class=hint style='display:none'>Snapshot from when it was shown — you are woken with a briefing when runs finish. "
         "For a live panel enable Settings → Interface → <em>iframe Sandbox Allow Same Origin</em>, or ask for <code>subagent_tasks view</code>.</div></div>"
-        f"<script type='application/json' id='sa-data'>{data}</script>"
+        f"<script type='application/json' id='{PANEL_DATA_ID}'>{data}</script>"
         f"<script>{_VIEWER_JS}</script></body></html>"
     )
 
@@ -824,6 +858,20 @@ class OpenWebUIEffects:
         await ChatMessages.upsert_message(am, child_chat_id, user_id, asst_msg)
         return um, am, history_list
 
+    async def code_interpreter_engine(self) -> str:
+        try:
+            from open_webui.models.config import Config
+            if not await Config.get("code_interpreter.enable"):
+                return ""
+            return str(await Config.get("code_interpreter.engine", "pyodide") or "")
+        except Exception:
+            return ""
+
+    async def message_embeds(self, chat_id: str, message_id: str) -> list:
+        from open_webui.models.chats import Chats
+        existing = await Chats.get_message_metadata(chat_id, message_id, "embeds")
+        return existing if isinstance(existing, list) else []
+
     async def retarget_turn(self, child_chat_id: str, assistant_id: str, model_id: str) -> None:
         """Reset an errored assistant message so the same turn can be retried on a fallback model."""
         from open_webui.models.chats import Chats
@@ -832,7 +880,7 @@ class OpenWebUIEffects:
 
     async def run_turn(self, rec: RunRecord, model_id: str, user_id_msg: str, assistant_id: str,
                        messages: list[dict], tool_ids: list[str], skill_ids: list[str], filter_ids: list[str],
-                       max_iterations: int, system_prompt: str = "") -> dict:
+                       max_iterations: int, system_prompt: str = "", features: Optional[dict] = None) -> dict:
         """One child completion through Open WebUI's own pipeline; awaits the turn (measured)."""
         from open_webui.models.chats import Chats
         from open_webui.models.users import Users
@@ -853,7 +901,7 @@ class OpenWebUIEffects:
                 for m in messages if m.get("role") in ("user", "assistant")],
             "session_id": f"subagent:{rec.child_chat_id}", "background_tasks": {},
             "tool_ids": tool_ids, "skill_ids": skill_ids, "filter_ids": filter_ids,
-            "features": {}, "files": [], "variables": {},
+            "features": dict(features or {}), "files": [], "variables": {},
         }
         await self.request.app.state.CHAT_COMPLETION_HANDLER(req, form, user=user)
         msg = await Chats.get_message_by_id_and_message_id(rec.child_chat_id, assistant_id) or {}
@@ -1211,7 +1259,8 @@ class Runtime:
             # The preset applies its own prompt; any other model (an override or a fallback) must be given it.
             system = agent.system_prompt if model_id != agent.model_id else ""
             outcome = await fx.run_turn(rec, model_id, um, am, messages, tool_ids, agent.skill_ids, agent.filter_ids,
-                                        self.limits.max_iterations, system)
+                                        self.limits.max_iterations, system,
+                                        features=agent_features(agent, await fx.code_interpreter_engine()))
             if not outcome["error"] or rec.model_index + 1 >= len(rec.fallback_chain) or rec.status != "running":
                 return outcome
             rec.model_index += 1
@@ -1599,6 +1648,24 @@ def _runtime() -> Runtime:
 # 5. Tool surface
 # ---------------------------------------------------------------------------
 
+PANEL_MARKER = f"id='{PANEL_DATA_ID}'"
+
+
+def is_panel_embed(embed) -> bool:
+    return isinstance(embed, str) and PANEL_MARKER in embed
+
+
+async def _existing_foreign_embeds(fx, chat_id: Optional[str], message_id: Optional[str]) -> list:
+    """Embeds already on the message that are not a subagent panel (best effort)."""
+    if not chat_id or not message_id:
+        return []
+    try:
+        existing = await fx.message_embeds(chat_id, message_id)
+    except Exception:
+        return []
+    return [e for e in existing if not is_panel_embed(e)] if isinstance(existing, list) else []
+
+
 class Tools:
     class Valves(BaseModel):
         max_concurrent: int = Field(default=20, description="Running subagents allowed per server process (-1 = unlimited).")
@@ -1639,10 +1706,14 @@ class Tools:
             "features": copy.deepcopy(meta.get("features") or {}), "variables": copy.deepcopy(meta.get("variables") or {}),
         }
 
-    async def _panel(self, rt: Runtime, runs: list[RunRecord], parent_chat_id: str, emitter, scope=None) -> Optional[str]:
+    async def _panel(self, rt: Runtime, runs: list[RunRecord], parent_chat_id: str, emitter, scope=None,
+                     message_id: Optional[str] = None, fx=None) -> Optional[str]:
         page = render_viewer_html(runs, parent_chat_id, rt.clock(), refresh_seconds=rt.limits.panel_refresh_seconds, scope=scope)
         if emitter:
-            await emitter({"type": "embeds", "data": {"embeds": [page]}})
+            # Open WebUI appends embeds unless replace=True, which stacked one panel per tool call on the message.
+            # Replace, but keep embeds other tools put on the same message (order matches OWUI's own prepend).
+            others = await _existing_foreign_embeds(fx, parent_chat_id, message_id) if fx else []
+            await emitter({"type": "embeds", "data": {"embeds": [page, *others], "replace": True}})
             return None
         return page
 
@@ -1684,8 +1755,11 @@ class Tools:
         if self.valves.show_panel:
             try:
                 runs = await rt.load_parent_runs(rec.parent_chat_id, rec.owner_user_id, fx)
-                await self._panel(rt, [r for r in runs if r.status == "running" or r.run_id == rec.run_id],
-                                  rec.parent_chat_id, __event_emitter__)
+                # One panel per message, updated in place: every run this message spawned, plus others still running.
+                mine = [r for r in runs if r.run_id == rec.run_id or r.status == "running"
+                        or (__message_id__ and r.parent_message_id == __message_id__)]
+                await self._panel(rt, mine, rec.parent_chat_id, __event_emitter__, message_id=__message_id__, fx=fx,
+                                  scope=[r.run_id for r in mine])  # scope keeps the live refresh to these runs
             except Exception:
                 pass
         return json.dumps({
@@ -1703,6 +1777,7 @@ class Tools:
         __user__: dict = None,
         __metadata__: dict = None,
         __chat_id__: str = None,
+        __message_id__: str = None,
         __event_emitter__=None,
     ) -> str:
         """
@@ -1734,7 +1809,7 @@ class Tools:
 
         if action in ("list", "view") and not ids:
             if action == "view":
-                page = await self._panel(rt, runs, parent, __event_emitter__)
+                page = await self._panel(rt, runs, parent, __event_emitter__, message_id=__message_id__, fx=fx)
                 if page is not None:
                     from fastapi.responses import HTMLResponse
                     return HTMLResponse(content=page, headers={"Content-Disposition": "inline"})
@@ -1777,7 +1852,7 @@ class Tools:
             elif action == "cancel":
                 out.append(await rt.cancel(rec, fx))
         if action == "view":
-            page = await self._panel(rt, targets, parent, __event_emitter__, scope=ids)
+            page = await self._panel(rt, targets, parent, __event_emitter__, scope=ids, message_id=__message_id__, fx=fx)
             if page is not None:
                 from fastapi.responses import HTMLResponse
                 return HTMLResponse(content=page, headers={"Content-Disposition": "inline"})
