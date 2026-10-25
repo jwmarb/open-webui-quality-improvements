@@ -90,9 +90,9 @@ Then **switch each function on** with its toggle in the Functions list. Make the
 - It is **global**: Functions list → ⋯ → *Global*.
 - It is **attached to the model**: Workspace → Models → edit → *Filters* / *Actions*.
 
-**The Filter is a per-chat switch.** It sets `toggle`, so even when attached it runs only in chats where the user turns it on. Use the switch in the chat input area. To have it **on by default** for a model, also tick it under that model's **Default Filters**.
+**The Filter is always on.** It defines no `toggle`, so a global Blackhole filter runs in every chat of every model, and there is no per-chat switch. To turn it off, set its `compaction_enabled` / `memory_enabled` valves to false, or make it non-global and attach it only to the models that should have it.
 
-**The Tool.** Enable `blackhole_recall` for the model under Workspace → Models → *Tools*, or per chat with the ➕ tools menu. It is model-facing: the model decides when to call it.
+**The Tool.** To give every model `blackhole_recall`, add it to a global tool-injecting filter, for example the Subagents filter's `tool_ids` valve: `subagents,blackhole_recall`. Otherwise enable it per model under Workspace → Models → *Tools*, or per chat with the ➕ tools menu. It is model-facing: the model decides when to call it.
 
 **Turn off Open WebUI's own context compaction** while Blackhole is on, so only one compactor runs:
 

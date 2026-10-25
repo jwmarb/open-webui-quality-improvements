@@ -104,7 +104,7 @@ cd ..
 
 This creates the `blackhole_filter`, `blackhole_action` and `blackhole_event` functions and the `blackhole_recall` tool via the API. Each plugin carries Blackhole's core package inside it, so no custom Docker image and no `pip install` on the server are needed. The Filter and Action are made active and global; the Event just needs to be on. Turn off Open WebUI's built-in context compaction so only one compactor runs.
 
-**Try it:** start a long chat, switch the Blackhole filter on in the chat's input area, then click **Compact now** in the message actions. The reply is still coherent, and *Memory view* shows the observational ledger. `blackhole_recall` lets the model search the full raw history.
+**Try it:** start a long chat with any model (Blackhole is always on), then click **Compact now** in the message actions. The reply is still coherent, and *Memory view* shows the observational ledger. `blackhole_recall` lets the model search the full raw history.
 
 ### Troubleshooting 🔧
 

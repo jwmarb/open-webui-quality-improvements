@@ -182,7 +182,9 @@ class Filter:
         )
 
     def __init__(self, config: Mapping[str, object] | None = None) -> None:
-        self.toggle = True
+        # No `toggle` attribute: Open WebUI 0.12.3 only puts filters that define `toggle` behind a
+        # per-chat switch, so a global Blackhole filter runs in every chat of every model.
+        # Turn parts off with the compaction_enabled / memory_enabled valves.
         known_fields = set(self.Valves.model_fields)
         filtered = {k: v for k, v in (config or {}).items() if k in known_fields}
         self.valves = self.Valves.model_validate(filtered)

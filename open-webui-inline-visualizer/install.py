@@ -290,7 +290,10 @@ def skill_files() -> list[dict]:
     return files
 
 
-PUBLIC_GRANT = [{"principal_type": "anyone", "principal_id": "*", "permission": "read"}]
+# Every signed-in user may read (models/access_grants.py: has_public_read_access_grant). Not
+# `anyone`: 0.12.3 strips `anyone` grants from tools and skills (filter_allowed_access_grants
+# without an anyone_permission_key), which left both admin-only.
+PUBLIC_GRANT = [{"principal_type": "user", "principal_id": "*", "permission": "read"}]
 
 
 def install_tool(api: Api, public: bool) -> None:

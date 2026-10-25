@@ -692,9 +692,11 @@ def main(argv=None) -> int:
            "  1. --no-bundle: the core package must be pip-installed in the backend's Python;\n"
            "     without it every plugin logs `core not available` and does nothing.\n") +
         
-        "  2. The filter is a per-chat switch: it is global now, so its toggle appears in every\n"
-        "     chat's input area. Turn it on per chat, or tick it under a model's Default Filters.\n"
-        "  3. Attach blackhole_recall per model (Workspace -> Models -> Tools) or per chat (+ menu).\n"
+        "  2. The filter is global and always on (no per-chat switch): every chat of every model\n"
+        "     is compacted and observed. Switch parts off with its compaction_enabled /\n"
+        "     memory_enabled valves.\n"
+        "  3. Give every model blackhole_recall by adding it to a global tool-injecting filter's\n"
+        "     tool_ids valve (e.g. subagents_global), or attach it per model / per chat.\n"
         "  4. Keep Open WebUI's built-in context compaction off (off by default in 0.12.3) so that\n"
         "     only one compactor runs."
     )

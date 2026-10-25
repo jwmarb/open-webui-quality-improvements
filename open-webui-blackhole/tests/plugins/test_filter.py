@@ -108,10 +108,10 @@ def _make_replay_stub():
 # ── Construction ──────────────────────────────────────────────────────────────
 
 
-def test_toggle_is_true():
+def test_no_toggle_so_a_global_filter_runs_for_every_chat():
     module = _load_plugin()
     f = module.Filter()
-    assert f.toggle is True
+    assert not hasattr(f, "toggle")
 
 
 def test_zero_arg_construction():
@@ -1024,7 +1024,7 @@ def test_core_missing_construction_and_inlet():
         assert m._CORE is False
 
         f = m.Filter()
-        assert f.toggle is True
+        assert not hasattr(f, "toggle")
 
         body = _make_body([{"role": "user", "content": "hi"}])
         result = asyncio.run(f.inlet(body, __metadata__=_make_metadata()))
