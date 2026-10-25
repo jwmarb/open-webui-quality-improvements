@@ -1,12 +1,13 @@
 # open-webui-quality-improvements — Project Knowledge Base
 
 ## OVERVIEW
-A collection of three self-contained, drop-in extensions for [Open WebUI](https://github.com/open-webui/open-webui) that give every model on an instance the abilities hosted assistants have: **Inline Visualizer** (charts/diagrams/interactive widgets drawn into the chat, checked in the browser before showing), **Subagents** (specialised agents that run in the background and wake the chat with their answers), and **Blackhole** (deterministic context compaction with observational memory for long chats). They rely only on Open WebUI's own extension points — tools, skills, global filters, workspace models — and install through stdlib-only Python installers that talk to the instance's HTTP API: no shell access on the server, no patched frontend, no `pip install` anywhere. Subagents and Blackhole target **Open WebUI 0.12.3** because they use its internals.
+A collection of four self-contained, drop-in extensions for [Open WebUI](https://github.com/open-webui/open-webui) that give every model on an instance the abilities hosted assistants have: **Inline Visualizer** (charts/diagrams/interactive widgets drawn into the chat, checked in the browser before showing), **Subagents** (specialised agents that run in the background and wake the chat with their answers), **Blackhole** (deterministic context compaction with observational memory for long chats), and **Thinking Slider** (a Thinking slider in the chat toolbar's Model controls, translated per provider by a global filter). They rely only on Open WebUI's own extension points — tools, skills, global filters, workspace models — and install through stdlib-only Python installers that talk to the instance's HTTP API: no shell access on the server, no patched frontend, no `pip install` anywhere. Subagents, Blackhole and Thinking Slider target **Open WebUI 0.12.3** because they use its internals.
 
 ## STRUCTURE
 - `open-webui-inline-visualizer/` — Inline Visualizer: `tool.py`, `filter.py`, `skills/visualize/`, `install.py`, `tests/`
 - `open-webui-subagents/` — Subagents: `tool.py`, `filter.py`, `agents/*.md` (editable agent prompts), `install.py`, `tests/`
 - `open-webui-blackhole/` — Blackhole: `filter.py`, `tool.py`, `action.py`, `event.py`, `install.py`, core package `open_webui_blackhole/`, `tests/`
+- `open-webui-thinking-slider/` — Thinking Slider: `filter.py` (profiles + filter), `install.py` (filter + per-model slider controls), `tests/`
 - `README.md` — collection-wide docs: what/why, install steps, troubleshooting, uninstall
 - `.env` — root-level dev credential (`OPEN_WEBUI_JWT`); untracked and NOT gitignored (see NOTES)
 
@@ -43,14 +44,16 @@ Tests (offline by default):
 - `(cd open-webui-inline-visualizer && ./run_tests.sh)` — unit + render (light/dark) + tool-flow suites; `--e2e [theme]` drives a live instance
 - `(cd open-webui-subagents && ./run_tests.sh)` — four offline suites; `--live [MODEL]` and `--restart` add the live suites against `OPENWEBUI_URL` (default http://localhost:3112)
 - `(cd open-webui-blackhole && ./run_tests.sh)` — compileall + pytest + mypy on core and plugins
+- `(cd open-webui-thinking-slider && ./run_tests.sh)` — offline pytest suite
 
 ## NOTES
 - The root `.env` holds `OPEN_WEBUI_JWT` and is **not** gitignored — there is no root `.gitignore`, so `git add .` at the root would commit it.
 - No CI config and no root-level build files exist; all tooling lives inside the subprojects.
-- Subagents and Blackhole pin Open WebUI 0.12.3 (their plugins declare `required_open_webui_version: 0.12.3`); a host upgrade may break them.
+- Subagents, Blackhole and Thinking Slider pin Open WebUI 0.12.3 (their plugins declare `required_open_webui_version: 0.12.3`); a host upgrade may break them.
 - Nested knowledge bases:
   - `open-webui-inline-visualizer/AGENTS.md` — Inline Visualizer extension
   - `open-webui-subagents/AGENTS.md` — Subagents extension
   - `open-webui-blackhole/AGENTS.md` — Blackhole plugins, installer, packaging
   - `open-webui-blackhole/open_webui_blackhole/open_webui_blackhole/AGENTS.md` — Blackhole core package
   - `open-webui-blackhole/tests/AGENTS.md` — Blackhole offline test suite
+  - `open-webui-thinking-slider/AGENTS.md` — Thinking Slider filter

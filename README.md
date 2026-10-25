@@ -2,7 +2,7 @@
   Open WebUI Quality Improvements ✨
 </h1>
 <p align="center">
-  A <strong>collection of drop-in extensions</strong> that give <em>every model in Open WebUI the abilities the hosted assistants have</em>: inline visuals, background subagents, and long-chat context management.
+  A <strong>collection of drop-in extensions</strong> that give <em>every model in Open WebUI the abilities the hosted assistants have</em>: inline visuals, background subagents, long-chat context management, and per-model thinking control.
 </p>
 
 <div align="center">
@@ -22,6 +22,7 @@ This repository collects self-contained improvements for [Open WebUI](https://gi
 | 📊 **Inline Visualizer** | Charts, diagrams and interactive widgets drawn straight into the chat, checked in your browser before they're shown | [`open-webui-inline-visualizer/`](open-webui-inline-visualizer/README.md) |
 | 🧵 **Subagents** | Specialised agents that run in the background, can be steered while they work, and wake your chat with their answers | [`open-webui-subagents/`](open-webui-subagents/README.md) |
 | 🕳️ **Blackhole** | Deterministic context compaction with observational memory — keeps long chats inside the model's context window without losing what was said | [`open-webui-blackhole/`](open-webui-blackhole/README.md) |
+| 🎚️ **Thinking Slider** | A Thinking slider in the chat toolbar for every model whose reasoning can be controlled (Claude, GPT-6, gpt-oss, DeepSeek, Qwen, MiMo, Gemma, …), translated into the knob each route honours (`reasoning_effort`, OpenRouter `reasoning`, `chat_template_kwargs.enable_thinking`) | [`open-webui-thinking-slider/`](open-webui-thinking-slider/README.md) |
 
 ## Why Use This? 🤔
 
@@ -31,7 +32,7 @@ Out of the box, an Open WebUI model answers in markdown, does all the work in on
 
 ### Prerequisites 📦
 
-- A running [Open WebUI](https://github.com/open-webui/open-webui) instance. Subagents and Blackhole target **0.12.3**, because they use Open WebUI's internals.
+- A running [Open WebUI](https://github.com/open-webui/open-webui) instance. Subagents, Blackhole and Thinking Slider target **0.12.3**, because they use Open WebUI's internals (Thinking Slider needs its Model controls).
 - An **admin** credential for that instance: email and password, a JWT, or an API key (`sk-...`).
 - [Python](https://www.python.org/) 3 on the machine you install from. The installers use only the standard library, so there's nothing to `pip install`, on your machine or on the server.
 - [Git](https://git-scm.com/) to clone this repository.
@@ -106,6 +107,19 @@ This creates the `blackhole_filter`, `blackhole_action` and `blackhole_event` fu
 
 **Try it:** start a long chat with any model (Blackhole is always on), then click **Compact now** in the message actions. The reply is still coherent, and *Memory view* shows the observational ledger. `blackhole_recall` lets the model search the full raw history.
 
+### 6. Install Thinking Slider 🎚️
+
+```sh
+cd open-webui-thinking-slider
+python install.py --base-url https://chat.example.com --email admin@example.com --dry-run   # preview; prompts for the password
+python install.py --base-url https://chat.example.com --token 'sk-...'                    # or an admin API key / JWT
+cd ..
+```
+
+This creates the global `thinking_slider_filter` function and adds a **Thinking** slider (Model controls knob, next to the model picker) to every served model whose reasoning can be controlled. A model needs a workspace record to carry a slider; the installer lists the ones it skipped.
+
+**Try it:** pick a Claude, DeepSeek or Qwen model, open the 🎛 knob in the input bar, set Thinking to *Off*, then to *Max*, and compare the reasoning block.
+
 ### Troubleshooting 🔧
 
 | Symptom | Fix |
@@ -121,6 +135,7 @@ This creates the `blackhole_filter`, `blackhole_action` and `blackhole_event` fu
 ```sh
 python open-webui-subagents/install.py --uninstall --base-url https://chat.example.com --email admin@example.com
 python open-webui-blackhole/install.py --uninstall --base-url https://chat.example.com --email admin@example.com
+python open-webui-thinking-slider/install.py --uninstall --base-url https://chat.example.com --email admin@example.com
 ```
 
 For the visualizer, delete the tool, skill and filter under *Workspace* and *Admin → Functions*. The [visualizer README](open-webui-inline-visualizer/README.md) covers its options in full.
@@ -131,7 +146,8 @@ For the visualizer, delete the tool, skill and filter under *Workspace* and *Adm
 open-webui-quality-improvements/
 ├── open-webui-inline-visualizer/   # tool.py, filter.py, skills/visualize/, install.py, tests/
 ├── open-webui-subagents/           # tool.py, filter.py, agents/*.md, install.py, tests/
-└── open-webui-blackhole/           # filter.py, tool.py, action.py, event.py, open_webui_blackhole/, install.py, tests/
+├── open-webui-blackhole/           # filter.py, tool.py, action.py, event.py, open_webui_blackhole/, install.py, tests/
+└── open-webui-thinking-slider/     # filter.py, install.py, docs/PROBE.md, tests/
 ```
 
 Each folder is self-contained (own tests, installer, license). Every project has its own `run_tests.sh`:
@@ -140,11 +156,12 @@ Each folder is self-contained (own tests, installer, license). Every project has
 (cd open-webui-inline-visualizer && ./run_tests.sh)
 (cd open-webui-subagents && ./run_tests.sh)
 (cd open-webui-blackhole && ./run_tests.sh)
+(cd open-webui-thinking-slider && ./run_tests.sh)
 ```
 
 ## License 📜
 
-Each project is licensed under the MIT License - see [`open-webui-inline-visualizer/LICENSE`](open-webui-inline-visualizer/LICENSE), [`open-webui-subagents/LICENSE`](open-webui-subagents/LICENSE) and [`open-webui-blackhole/LICENSE`](open-webui-blackhole/LICENSE) for details.
+Each project is licensed under the MIT License - see [`open-webui-inline-visualizer/LICENSE`](open-webui-inline-visualizer/LICENSE), [`open-webui-subagents/LICENSE`](open-webui-subagents/LICENSE) [`open-webui-blackhole/LICENSE`](open-webui-blackhole/LICENSE) and [`open-webui-thinking-slider/LICENSE`](open-webui-thinking-slider/LICENSE) for details.
 
 ---
 
