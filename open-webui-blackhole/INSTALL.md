@@ -105,6 +105,8 @@ All settings are the **Filter's** Valves (Admin Panel → Functions → `blackho
 
 **Worker models.** `observer_models`, `reflector_models` and `dropper_models` each take a comma-separated list of model ids, which are tried in order. An empty list means "use the chat's own model". Worker calls are billed like any other model call, so pointing the workers at a cheap model is the main cost lever.
 
+**Reasoning worker models.** With `worker_disable_reasoning` on (the default), every worker call asks for `reasoning_effort: "none"` (Ollama models get `think: false`). A model that answers 400/422 is retried once without it, and is then sent the plain request for an hour. A cut-off or reasoning-only answer cools that model and moves to the next one in the list. If memory stays empty, look for `blackhole observer produced no usable output` in the server log: it names each model and why it failed. A worker that finds nothing to record logs `blackhole observer skipped` at INFO, right after a line giving the cause (`over budget`, or `answered without parseable JSON`). An Ollama model whose own params set Think overrides `think: false`.
+
 **Where other plugins read settings.** The Tool and Action read the copy of the settings that the Filter saves, so they see your values only after the Filter has run once in some chat. Until then, the *Settings* button says so.
 
 **Restart behaviour.** The ledger lives in Open WebUI's own database, in the `blackhole_ledger_entry`, `blackhole_state` and `blackhole_config` tables, so it survives restarts and image upgrades. Plugin settings are stored with the function, as for any Open WebUI function.

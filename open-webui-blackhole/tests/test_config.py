@@ -1,3 +1,4 @@
+import pytest
 from open_webui_blackhole.config import (
     CompactionConfig,
     MemoryConfig,
@@ -32,3 +33,20 @@ def test_parse_config_keeps_valid_siblings_and_defaults_invalid_fields():
 
 def test_parse_config_absent_compact_after_tokens_key_falls_back_to_default():
     assert parse_config({'compaction': {}}).compaction.compact_after_tokens == 24000
+
+
+def test_worker_disable_reasoning_defaults_on_and_round_trips():
+    from open_webui_blackhole.config import config_to_dict, default_config, parse_config
+
+    assert default_config().worker_disable_reasoning is True
+    assert config_to_dict(default_config())["workerDisableReasoning"] is True
+    off = parse_config({"workerDisableReasoning": False})
+    assert off.worker_disable_reasoning is False
+    assert parse_config(config_to_dict(off)) == off
+
+
+@pytest.mark.parametrize("junk", ["false", 0, 1, None, [], {}])
+def test_worker_disable_reasoning_non_bool_falls_back_to_true(junk):
+    from open_webui_blackhole.config import parse_config
+
+    assert parse_config({"workerDisableReasoning": junk}).worker_disable_reasoning is True

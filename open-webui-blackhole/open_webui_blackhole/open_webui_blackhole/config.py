@@ -68,6 +68,10 @@ class BlackholeConfig:
     models: ModelsConfig = field(default_factory=ModelsConfig)
     cooldown_seconds: int = 60
     debug: bool = False
+    #: Ask worker models not to reason (``reasoning_effort: "none"``). Cheap
+    #: reasoning models otherwise spend the whole completion budget thinking
+    #: and return no JSON. Turning it off restores the bare worker payload.
+    worker_disable_reasoning: bool = True
 
 
 # ── Field coercion helpers (per-field fallback to defaults) ──────────────────
@@ -204,6 +208,7 @@ def parse_config(value: Mapping[str, object] | str | None) -> BlackholeConfig:
         models=_parse_models(data.get("models")),
         cooldown_seconds=_cooldown_seconds(data.get("cooldownSeconds"), 60),
         debug=_bool(data.get("debug"), False),
+        worker_disable_reasoning=_bool(data.get("workerDisableReasoning"), True),
     )
 
 
@@ -232,6 +237,7 @@ def config_to_dict(config: BlackholeConfig) -> dict[str, object]:
         },
         "cooldownSeconds": config.cooldown_seconds,
         "debug": config.debug,
+        "workerDisableReasoning": config.worker_disable_reasoning,
     }
 
 

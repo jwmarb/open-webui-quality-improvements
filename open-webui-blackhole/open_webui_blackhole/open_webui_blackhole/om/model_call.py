@@ -26,15 +26,21 @@ and never block or break the user's chat. This module provides:
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
+import logging
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 from open_webui_blackhole.compile import estimate_tokens
 from open_webui_blackhole.ledger import LedgerStore
 
+_log = logging.getLogger(__name__)
+
 __all__ = [
+    "AdapterCompletion",
     "ChatAdapter",
     "DEFAULT_CONTEXT_WINDOW",
     "ModelCallError",
@@ -47,6 +53,7 @@ __all__ = [
     "create_openwebui_adapter",
     "is_cooldown_worthy_error",
     "is_deterministic_error",
+    "is_reasoning_option_rejection",
     "is_retryable_error",
     "mark_cooldown",
     "parse_json_lenient",
@@ -160,8 +167,14 @@ class ModelCallResult:
     - success: ``ok=True`` with ``data`` (the parsed JSON) and ``raw_text``;
     - every adapter failed: ``ok=False`` with ``error`` and
       ``cooldown_worthy`` (classified via :func:`is_cooldown_worthy_error`);
+    - the model answered but unusably: ``ok=False``, ``cooldown_worthy=True``
+      for a truncated (``finish_reason == "length"``) or reasoning-only
+      (empty content) response, so the next candidate is tried;
     - prompt over budget, or malformed/empty JSON from the first usable
       response: :func:`call_model` returns ``None`` (never cooled) instead.
+
+    ``finish_reason`` and ``usage`` carry the provider's metadata when the
+    adapter reported it, for diagnostics.
     """
 
     ok: bool
@@ -170,6 +183,23 @@ class ModelCallResult:
     raw_text: str = ""
     error: str | None = None
     cooldown_worthy: bool = False
+    finish_reason: str | None = None
+    usage: Mapping[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class AdapterCompletion:
+    """A completion with the metadata a plain string loses.
+
+    ``content`` is the answer; ``reasoning_content`` is the model's thinking,
+    kept apart so it is never parsed as the answer. Adapters may still return
+    a bare ``str`` (content only, metadata unknown).
+    """
+
+    content: str = ""
+    reasoning_content: str = ""
+    finish_reason: str | None = None
+    usage: Mapping[str, object] | None = None
 
 
 class ModelCallError(Exception):
@@ -185,7 +215,11 @@ class ModelNotFoundError(ModelCallError):
 
 @runtime_checkable
 class ChatAdapter(Protocol):
-    """One way to get a model completion; returns text, raises on failure."""
+    """One way to get a model completion; raises on failure.
+
+    Returns the answer text, or an :class:`AdapterCompletion` when the adapter
+    can also report ``finish_reason``, usage and reasoning text.
+    """
 
     async def complete(
         self,
@@ -193,7 +227,7 @@ class ChatAdapter(Protocol):
         messages: Sequence[Mapping[str, object]],
         max_tokens: int,
         task: str,
-    ) -> str: ...
+    ) -> "str | AdapterCompletion": ...
 
 
 # ── Budget math ──────────────────────────────────────────────────────────────
@@ -287,6 +321,38 @@ def parse_json_lenient(text: str) -> object | None:
 # ── call_model ───────────────────────────────────────────────────────────────
 
 
+def _usage_summary(usage: Mapping[str, object] | None) -> str:
+    """``completion=4096 reasoning=4096 text=0`` from an OpenAI-style usage block."""
+    if not isinstance(usage, Mapping):
+        return ""
+    details = usage.get("completion_tokens_details")
+    details = details if isinstance(details, Mapping) else {}
+    parts = [
+        ("completion", usage.get("completion_tokens")),
+        ("reasoning", details.get("reasoning_tokens")),
+        ("text", details.get("text_tokens")),
+    ]
+    return " ".join(f"{name}={value}" for name, value in parts if isinstance(value, int) and not isinstance(value, bool))
+
+
+def _unusable_completion_reason(completion: AdapterCompletion) -> str | None:
+    """Why a completion cannot be a worker answer, or ``None`` when it may be parsed.
+
+    A truncated answer (``finish_reason == "length"``) is rejected even when it
+    happens to parse: the JSON may stop mid-list. Reasoning text is never parsed
+    as the answer.
+    """
+    usage = _usage_summary(completion.usage)
+    suffix = f" ({usage})" if usage else ""
+    if completion.finish_reason == "length":
+        return f"output truncated: finish_reason=length{suffix}"
+    if completion.finish_reason == "content_filter":
+        return f"output blocked: finish_reason=content_filter{suffix}"
+    if not completion.content.strip() and completion.reasoning_content.strip():
+        return f"empty content; reasoning-only response{suffix}"
+    return None
+
+
 async def call_model(request: ModelCallRequest, adapters: Sequence[ChatAdapter]) -> ModelCallResult | None:
     """Run ``request`` against ``adapters`` in order; return at the first success.
 
@@ -301,6 +367,9 @@ async def call_model(request: ModelCallRequest, adapters: Sequence[ChatAdapter])
       explicit and to keep ``wait_for`` cancellation tidy).
     """
     if not prompt_fits_budget(request):
+        _log.info("blackhole %s: prompt for %s over budget (about %d prompt + %d completion tokens > window %d)",
+                  request.task, request.model_id, estimate_tokens(request.messages),
+                  _effective_max_tokens(request), request.context_window)
         return None
     max_tokens = _effective_max_tokens(request)
     error = "no adapters available"
@@ -322,10 +391,33 @@ async def call_model(request: ModelCallRequest, adapters: Sequence[ChatAdapter])
             error = str(exc) or exc.__class__.__name__
             cooldown_worthy = is_cooldown_worthy_error(exc)
         else:
-            data = parse_json_lenient(text)
+            completion = text if isinstance(text, AdapterCompletion) else AdapterCompletion(content=str(text or ""))
+            unusable = _unusable_completion_reason(completion)
+            if unusable is not None:
+                # The model answered, but not usably: cool it so the chain moves on,
+                # instead of a silent skip that retries the same failure forever.
+                return ModelCallResult(
+                    ok=False,
+                    model_id=request.model_id,
+                    raw_text=completion.content,
+                    error=unusable,
+                    cooldown_worthy=True,
+                    finish_reason=completion.finish_reason,
+                    usage=completion.usage,
+                )
+            data = parse_json_lenient(completion.content)
             if data is None:
+                _log.info("blackhole %s: %s answered without parseable JSON (%d chars, finish_reason=%s)",
+                          request.task, request.model_id, len(completion.content), completion.finish_reason)
                 return None
-            return ModelCallResult(ok=True, model_id=request.model_id, data=data, raw_text=text)
+            return ModelCallResult(
+                ok=True,
+                model_id=request.model_id,
+                data=data,
+                raw_text=completion.content,
+                finish_reason=completion.finish_reason,
+                usage=completion.usage,
+            )
         # Failure: remember it and try the next adapter.
     return ModelCallResult(
         ok=False, model_id=request.model_id, data=None, raw_text="", error=error, cooldown_worthy=cooldown_worthy
@@ -364,13 +456,18 @@ def _is_http_response(response: object) -> bool:
     return isinstance(status, int) and not isinstance(status, bool) and isinstance(body, (bytes, bytearray))
 
 
-def _response_text(response: object) -> str:
-    """Extract assistant text from a ``generate_chat_completion`` response.
+def _response_text(response: object) -> AdapterCompletion:
+    """Extract the assistant completion from a ``generate_chat_completion`` response.
 
     Port of ``open_webui/utils/context_compaction.py::_response_text`` minus
     the starlette import: list-of-one is unwrapped, HTTP responses are
     decoded from ``body`` (``status_code >= 400`` raises), and the
     ``choices``/``output`` shapes are read the same way the host does.
+
+    Unlike the host helper, ``content`` and ``reasoning_content`` are kept
+    apart (reasoning is never the answer), and ``finish_reason`` and
+    ``usage`` are carried so a truncated or reasoning-only completion can be
+    told apart from a malformed one.
     """
     if isinstance(response, list) and len(response) == 1:
         response = response[0]
@@ -383,13 +480,24 @@ def _response_text(response: object) -> str:
         try:
             response = json.loads(text)
         except (json.JSONDecodeError, ValueError):
-            return ""
+            return AdapterCompletion()
     if not isinstance(response, dict):
-        return ""
+        return AdapterCompletion()
+    usage = response.get("usage")
+    usage_copy = dict(usage) if isinstance(usage, Mapping) else None
     choices = response.get("choices") or []
     if choices:
-        message = choices[0].get("message") or {}
-        return message.get("content") or message.get("reasoning_content") or ""
+        choice = choices[0] if isinstance(choices[0], Mapping) else {}
+        message = choice.get("message") or {}
+        if not isinstance(message, Mapping):
+            message = {}
+        finish = choice.get("finish_reason")
+        return AdapterCompletion(
+            content=_text_of(message.get("content")),
+            reasoning_content=_text_of(message.get("reasoning_content") or message.get("reasoning")),
+            finish_reason=finish if isinstance(finish, str) else None,
+            usage=usage_copy,
+        )
     parts: list[str] = []
     for item in response.get("output") or []:
         if not isinstance(item, dict):
@@ -397,7 +505,58 @@ def _response_text(response: object) -> str:
         for content in item.get("content") or []:
             if isinstance(content, dict):
                 parts.append(content.get("text") or content.get("content") or "")
-    return "\n".join(part for part in parts if part)
+    details = response.get("incomplete_details")
+    out_finish: str | None = None
+    if response.get("status") == "incomplete" or details:
+        reason = details.get("reason") if isinstance(details, Mapping) else None
+        out_finish = "content_filter" if reason == "content_filter" else "length"
+    return AdapterCompletion(
+        content="\n".join(part for part in parts if part),
+        finish_reason=out_finish,
+        usage=usage_copy,
+    )
+
+
+def _text_of(value: object) -> str:
+    """Message text: a string, or the joined ``text`` of a content-parts list."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        texts = []
+        for part in value:
+            if isinstance(part, str):
+                texts.append(part)
+            elif isinstance(part, Mapping) and isinstance(part.get("text"), str):
+                texts.append(part["text"])
+        return "".join(texts)
+    return str(value)
+
+
+#: A 4xx status in an error message, as ``_response_text`` and the host phrase it.
+_HTTP_4XX_RE = re.compile(r"(?:HTTP|status|error)\s*:?\s*(4\d\d)\b|(?:^|[\s:([{=\"'])(4\d\d)\b", re.IGNORECASE)
+#: Request-rejected statuses. Proxies (LiteLLM: "Upstream request failed")
+#: often do not say which field they refused, so the status is the signal.
+#: The bare alternative can also match a stray "400" in free text (e.g.
+#: "processed 400 rows"); the cost is one extra bounded call, by design.
+_REQUEST_REJECTED = {"400", "422"}
+
+
+def is_reasoning_option_rejection(error: BaseException) -> bool:
+    """True when ``error`` may be the provider refusing the reasoning option.
+
+    Any 400/422 qualifies: providers and proxies frequently answer an
+    unsupported ``reasoning_effort`` with a generic bad-request body, so the
+    option cannot be identified from the text. The caller retries exactly
+    once with the option removed and nothing else changed, so a request that
+    was bad for another reason simply fails again. Auth, not-found, timeout,
+    conflict, rate-limit and 5xx failures never qualify.
+    """
+    match = _HTTP_4XX_RE.search(str(error))
+    if match is None:
+        return False
+    return (match.group(1) or match.group(2)) in _REQUEST_REJECTED
 
 
 class OpenWebUIChatAdapter:
@@ -409,6 +568,12 @@ class OpenWebUIChatAdapter:
     request, whose ``request.state`` carries chat metadata and bypass
     flags that ``generate_chat_completion`` would merge into the worker
     call.
+
+    With ``disable_reasoning`` (the default) the payload asks for
+    ``reasoning_effort: "none"``, so a reasoning model answers instead of
+    spending the whole completion budget thinking. A provider that rejects
+    that option (see :func:`is_reasoning_option_rejection`) is retried
+    exactly once without it.
     """
 
     def __init__(
@@ -417,11 +582,22 @@ class OpenWebUIChatAdapter:
         user: object,
         generate: Callable[..., Awaitable[object]] | None = None,
         build_request: Callable[[], object] | None = None,
+        disable_reasoning: bool = True,
     ) -> None:
         self._app = app
         self._user = user
         self._generate = generate
         self._build_request = build_request
+        self._disable_reasoning = disable_reasoning
+
+    async def _generate_once(self, payload: Mapping[str, Any]) -> AdapterCompletion:
+        assert self._generate is not None and self._build_request is not None
+        # A fresh deep copy per attempt: the host edits ``messages`` in place
+        # (system-prompt injection, the developer-role rewrite), which would
+        # otherwise leak into the retry and back into the caller's request.
+        form_data = copy.deepcopy(dict(payload))
+        response = await self._generate(self._build_request(), form_data=form_data, user=self._user)
+        return _response_text(response)
 
     async def complete(
         self,
@@ -429,14 +605,15 @@ class OpenWebUIChatAdapter:
         messages: Sequence[Mapping[str, object]],
         max_tokens: int,
         task: str,
-    ) -> str:
+    ) -> AdapterCompletion:
         if self._generate is None or self._build_request is None:
             raise RuntimeError("OpenWebUIChatAdapter was not built by create_openwebui_adapter")
         # A missing model id must cool the candidate, not burn every cycle
         # (context ruling 3); check before calling so the failure is ours,
         # with a stable message.
         models = getattr(getattr(self._app, "state", None), "MODELS", None)
-        if models is not None and models.get(model_id) is None:
+        model = models.get(model_id) if models is not None else None
+        if models is not None and model is None:
             raise ModelNotFoundError(f"Model not found: {model_id}")
         payload: dict[str, Any] = {
             "model": model_id,
@@ -445,11 +622,81 @@ class OpenWebUIChatAdapter:
             "max_tokens": max_tokens,
             "metadata": {"task": task},
         }
-        response = await self._generate(self._build_request(), form_data=payload, user=self._user)
-        return _response_text(response)
+        if not self._disable_reasoning:
+            return await self._generate_once(payload)
+        if _reasoning_rejected_recently(model_id):
+            completion = await self._generate_once(payload)
+            if _unusable_completion_reason(completion) is not None:
+                # The bare payload is not working either: stop skipping the option.
+                _forget_reasoning_rejection(model_id)
+            return completion
+        try:
+            return await self._generate_once({**payload, **_no_reasoning_params(model)})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not is_reasoning_option_rejection(exc):
+                raise
+            _log.debug("blackhole worker: %s rejected the no-reasoning option (%s); retrying without it",
+                       model_id, one_line(str(exc), 200))
+        # The provider refused the option itself: one bare retry, never more.
+        # The bare retry shares call_model's single deadline, so a slow
+        # rejection can leave it too little time; that is accepted.
+        completion = await self._generate_once(payload)
+        if _unusable_completion_reason(completion) is None:
+            _remember_reasoning_rejection(model_id)
+        return completion
 
 
-def create_openwebui_adapter(app: object, user: object) -> OpenWebUIChatAdapter | None:
+#: How long a model that refused the no-reasoning option is sent the bare
+#: payload directly, skipping the wasted rejected round trip.
+REASONING_REJECTION_TTL_SECONDS = 3600.0
+_reasoning_rejections: dict[str, float] = {}
+
+
+def _reasoning_rejected_recently(model_id: str) -> bool:
+    at = _reasoning_rejections.get(model_id)
+    return at is not None and time.monotonic() - at < REASONING_REJECTION_TTL_SECONDS
+
+
+def _remember_reasoning_rejection(model_id: str) -> None:
+    # Only after the bare retry gave a usable answer: a request bad for another
+    # reason fails twice, and a fluke 400 followed by a thinking-only bare answer
+    # must not pin the model to the payload that makes it think.
+    if model_id not in _reasoning_rejections:
+        _log.info("blackhole worker: %s rejected the no-reasoning option; sending it without the option for %ds",
+                  model_id, int(REASONING_REJECTION_TTL_SECONDS))
+    _reasoning_rejections[model_id] = time.monotonic()
+
+
+def _forget_reasoning_rejection(model_id: str) -> None:
+    if _reasoning_rejections.pop(model_id, None) is not None:
+        _log.info("blackhole worker: %s gave an unusable answer without the no-reasoning option; "
+                  "sending the option again", model_id)
+
+
+def _no_reasoning_params(model: object) -> dict[str, Any]:
+    """The no-reasoning request keys for ``model``.
+
+    Ollama-owned models go through the host's OpenAI-to-Ollama conversion,
+    which drops ``reasoning_effort`` but lifts ``options.think`` to the root.
+    A ``think`` param set on the Ollama model itself overrides this (the host
+    applies model params unconditionally there). For an arena model the host
+    picks the sub-model later, so an Ollama sub-model gets ``reasoning_effort``
+    (dropped); the truncated/reasoning-only cooldown is the safety net.
+    """
+    if isinstance(model, Mapping) and model.get("owned_by") == "ollama":
+        return {"options": {"think": False}}
+    return {"reasoning_effort": "none"}
+
+
+def one_line(text: str, limit: int) -> str:
+    """``text`` with control characters flattened, cut to ``limit`` characters."""
+    flat = "".join(ch if ch.isprintable() else " " for ch in text)
+    return flat[:limit]
+
+
+def create_openwebui_adapter(app: object, user: object, disable_reasoning: bool = True) -> OpenWebUIChatAdapter | None:
     """Build the production adapter; ``None`` when the host runtime is absent.
 
     ``user`` may be the Filter's ``__user__`` dict (``model_dump()`` shape);
@@ -461,7 +708,7 @@ def create_openwebui_adapter(app: object, user: object) -> OpenWebUIChatAdapter 
     try:
         from open_webui.models.users import UserModel  # type: ignore[import-not-found]
         from open_webui.utils.chat import generate_chat_completion  # type: ignore[import-not-found]
-        from starlette.requests import Request  # type: ignore[import-not-found]
+        from starlette.requests import Request  # type: ignore[import-not-found, unused-ignore]
     except Exception:
         return None
 
@@ -491,4 +738,6 @@ def create_openwebui_adapter(app: object, user: object) -> OpenWebUIChatAdapter 
         request.state.enable_api_keys = False
         return request
 
-    return OpenWebUIChatAdapter(app, user, generate=generate_chat_completion, build_request=build_request)
+    return OpenWebUIChatAdapter(
+        app, user, generate=generate_chat_completion, build_request=build_request, disable_reasoning=disable_reasoning
+    )

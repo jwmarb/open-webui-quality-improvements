@@ -16,6 +16,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from open_webui_blackhole.config import default_config
 from open_webui_blackhole.ledger import SQLiteLedgerStore
 from open_webui_blackhole.om.records import observation_entry, reflection_entry
@@ -642,7 +644,7 @@ def test_outlet_schedules_one_task_above_threshold(tmp_path):
 
     # Inject a fake replay and adapter
     f._replay_factory = lambda: _make_replay_stub()
-    f._adapter_factory = lambda app, user: object()
+    f._adapter_factory = lambda app, user, *_a: object()
 
     scheduled = []
 
@@ -667,7 +669,7 @@ def test_outlet_no_schedule_below_threshold(tmp_path):
     f.valves = module.Filter.Valves(observer_threshold_tokens=999999)
 
     f._replay_factory = lambda: _make_replay_stub()
-    f._adapter_factory = lambda app, user: object()
+    f._adapter_factory = lambda app, user, *_a: object()
 
     scheduled = []
     f._schedule = lambda coro: scheduled.append(coro) or coro.close()
@@ -686,7 +688,7 @@ def test_outlet_no_schedule_when_last_is_user(tmp_path):
     f.valves = module.Filter.Valves(observer_threshold_tokens=100)
 
     f._replay_factory = lambda: _make_replay_stub()
-    f._adapter_factory = lambda app, user: object()
+    f._adapter_factory = lambda app, user, *_a: object()
 
     scheduled = []
     f._schedule = lambda coro: scheduled.append(coro) or coro.close()
@@ -706,7 +708,7 @@ def test_outlet_no_schedule_when_id_mismatch(tmp_path):
     f.valves = module.Filter.Valves(observer_threshold_tokens=100)
 
     f._replay_factory = lambda: _make_replay_stub()
-    f._adapter_factory = lambda app, user: object()
+    f._adapter_factory = lambda app, user, *_a: object()
 
     scheduled = []
     f._schedule = lambda coro: scheduled.append(coro) or coro.close()
@@ -726,7 +728,7 @@ def test_outlet_no_schedule_memory_disabled(tmp_path):
     f.valves = module.Filter.Valves(memory_enabled=False, observer_threshold_tokens=100)
 
     f._replay_factory = lambda: _make_replay_stub()
-    f._adapter_factory = lambda app, user: object()
+    f._adapter_factory = lambda app, user, *_a: object()
 
     scheduled = []
     f._schedule = lambda coro: scheduled.append(coro) or coro.close()
@@ -744,7 +746,7 @@ def test_outlet_no_schedule_unsaved_chat(tmp_path):
     f.valves = module.Filter.Valves(observer_threshold_tokens=100)
 
     f._replay_factory = lambda: _make_replay_stub()
-    f._adapter_factory = lambda app, user: object()
+    f._adapter_factory = lambda app, user, *_a: object()
 
     scheduled = []
     f._schedule = lambda coro: scheduled.append(coro) or coro.close()
@@ -768,7 +770,7 @@ def test_outlet_no_schedule_retry_gate_active(tmp_path):
     store.save_state(state)
 
     f._replay_factory = lambda: _make_replay_stub()
-    f._adapter_factory = lambda app, user: object()
+    f._adapter_factory = lambda app, user, *_a: object()
 
     scheduled = []
     f._schedule = lambda coro: scheduled.append(coro) or coro.close()
@@ -786,7 +788,7 @@ def test_outlet_no_schedule_adapter_none(tmp_path):
     f.valves = module.Filter.Valves(observer_threshold_tokens=100)
 
     f._replay_factory = lambda: _make_replay_stub()
-    f._adapter_factory = lambda app, user: None  # returns None
+    f._adapter_factory = lambda app, user, *_a: None  # returns None
 
     scheduled = []
     f._schedule = lambda coro: scheduled.append(coro) or coro.close()
@@ -804,7 +806,7 @@ def test_outlet_no_schedule_replay_none(tmp_path):
     f.valves = module.Filter.Valves(observer_threshold_tokens=100)
 
     f._replay_factory = lambda: None  # no replay
-    f._adapter_factory = lambda app, user: object()
+    f._adapter_factory = lambda app, user, *_a: object()
 
     scheduled = []
     f._schedule = lambda coro: scheduled.append(coro) or coro.close()
@@ -822,7 +824,7 @@ def test_outlet_always_returns_body_untouched(tmp_path):
     f.valves = module.Filter.Valves(observer_threshold_tokens=100)
 
     f._replay_factory = lambda: _make_replay_stub()
-    f._adapter_factory = lambda app, user: object()
+    f._adapter_factory = lambda app, user, *_a: object()
 
     scheduled = []
     f._schedule = lambda coro: scheduled.append(coro) or coro.close()
@@ -842,7 +844,7 @@ def test_outlet_captured_coroutine_is_run_cycle(tmp_path):
     f.valves = module.Filter.Valves(observer_threshold_tokens=100)
 
     f._replay_factory = lambda: _make_replay_stub()
-    f._adapter_factory = lambda app, user: object()
+    f._adapter_factory = lambda app, user, *_a: object()
 
     captured = []
 
@@ -870,7 +872,7 @@ def test_strong_reference_set_holds_task(tmp_path):
     f.valves = module.Filter.Valves(observer_threshold_tokens=100)
 
     f._replay_factory = lambda: _make_replay_stub()
-    f._adapter_factory = lambda app, user: object()
+    f._adapter_factory = lambda app, user, *_a: object()
 
     # Use the real _schedule_background with a controllable run_cycle
     event = asyncio.Event()
@@ -974,7 +976,7 @@ def test_outlet_build_transcript_raising(tmp_path):
         get_reasoning_format=lambda m: None,
     )
     f._replay_factory = lambda: bad_replay
-    f._adapter_factory = lambda app, user: object()
+    f._adapter_factory = lambda app, user, *_a: object()
 
     body = _make_outlet_body(n_messages=10, chars=1000)
     request = _make_request()
@@ -994,7 +996,7 @@ def test_outlet_get_state_raising(tmp_path):
     f.valves = module.Filter.Valves(observer_threshold_tokens=100)
 
     f._replay_factory = lambda: _make_replay_stub()
-    f._adapter_factory = lambda app, user: object()
+    f._adapter_factory = lambda app, user, *_a: object()
 
     body = _make_outlet_body(n_messages=10, chars=1000)
     request = _make_request()
@@ -1034,3 +1036,35 @@ def test_core_missing_construction_and_inlet():
         sys.modules.pop("open_webui_blackhole", None)
         for key, mod in saved_modules.items():
             sys.modules[key] = mod
+
+
+# ── worker_disable_reasoning valve ───────────────────────────────────────────
+
+
+def test_valves_to_config_maps_worker_disable_reasoning():
+    module = _load_plugin()
+    assert module.valves_to_config(module.Filter.Valves()).worker_disable_reasoning is True
+    off = module.valves_to_config(module.Filter.Valves(worker_disable_reasoning=False))
+    assert off.worker_disable_reasoning is False
+
+
+@pytest.mark.parametrize("valve,expected", [(None, True), (True, True), (False, False)])
+def test_outlet_passes_worker_disable_reasoning_to_the_adapter_factory(tmp_path, valve, expected):
+    module = _load_plugin()
+    store = _make_store(tmp_path)
+    f = _make_filter(module, store)
+    kwargs = {"observer_threshold_tokens": 100}
+    if valve is not None:
+        kwargs["worker_disable_reasoning"] = valve
+    f.valves = module.Filter.Valves(**kwargs)
+    f._replay_factory = lambda: _make_replay_stub()
+    seen = []
+
+    def factory(app, user, disable_reasoning):
+        seen.append(disable_reasoning)
+        return object()
+
+    f._adapter_factory = factory
+    f._schedule = lambda coro: coro.close()
+    asyncio.run(f.outlet(_make_outlet_body(n_messages=10, chars=1000), __user__=_make_user(), __request__=_make_request()))
+    assert seen == [expected]

@@ -1,7 +1,7 @@
 """
 title: Blackhole Events
 author: open-webui-blackhole
-version: 0.1.0
+version: 0.1.1
 required_open_webui_version: 0.12.3
 description: Blackhole housekeeping — bootstraps the ledger tables at startup, cleans up when a chat, a user's chats, or a user is deleted, and sweeps ledger rows for chats the host no longer has (e.g. folder deletion with contents).
 """

@@ -1,7 +1,7 @@
 """
 title: Blackhole
 author: open-webui-blackhole
-version: 0.1.0
+version: 0.1.1
 required_open_webui_version: 0.12.3
 description: Deterministic conversation compaction and session-aware observational memory for Open WebUI.
 """
@@ -97,6 +97,7 @@ def valves_to_config(valves: "Filter.Valves") -> "BlackholeConfig":
         },
         "cooldownSeconds": valves.cooldown_seconds,
         "debug": valves.debug,
+        "workerDisableReasoning": valves.worker_disable_reasoning,
     }
     return parse_config(data)
 
@@ -180,6 +181,14 @@ class Filter:
             default=False,
             description="Enable debug logging",
         )
+        worker_disable_reasoning: bool = Field(
+            default=True,
+            description=(
+                "Ask worker models not to reason (reasoning_effort: none; think: false for Ollama) so cheap "
+                "reasoning models return JSON instead of spending the whole budget thinking. A model that "
+                "rejects the option (400/422) is retried once without it, then sent without it for an hour."
+            ),
+        )
 
     def __init__(self, config: Mapping[str, object] | None = None) -> None:
         # No `toggle` attribute: Open WebUI 0.12.3 only puts filters that define `toggle` behind a
@@ -200,7 +209,7 @@ class Filter:
             self._replay_factory = load_host_replay
         else:
             self._store_factory = lambda: None
-            self._adapter_factory = lambda app, user: None
+            self._adapter_factory = lambda app, user, disable_reasoning=True: None
             self._replay_factory = lambda: None
         self._clock = time.time
         self._schedule = _schedule_background
@@ -347,7 +356,7 @@ class Filter:
 
             if __request__ is None:
                 return body
-            adapter = self._adapter_factory(__request__.app, __user__)
+            adapter = self._adapter_factory(__request__.app, __user__, config.worker_disable_reasoning)
             if adapter is None:
                 return body
 

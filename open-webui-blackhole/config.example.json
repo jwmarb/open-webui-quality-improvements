@@ -20,5 +20,6 @@
     "dropper": []
   },
   "cooldownSeconds": 60,
-  "debug": false
+  "debug": false,
+  "workerDisableReasoning": true
 }

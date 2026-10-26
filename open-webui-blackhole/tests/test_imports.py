@@ -28,7 +28,7 @@ def test_core_imports_without_open_webui(tmp_path):
     code = (
         "import sys; sys.modules['open_webui'] = None\n"
         "import importlib, open_webui_blackhole as b\n"
-        "assert b.__version__ == '0.1.0', b.__version__\n"
+        "assert b.__version__ == '0.1.1', b.__version__\n"
         "for sub in ('config', 'ledger', 'search', 'host', 'render_html', 'compile', 'om.runtime',\n"
         "            'om.model_call', 'om.projection', 'om.records'):\n"
         "    importlib.import_module('open_webui_blackhole.' + sub)\n"

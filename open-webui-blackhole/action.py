@@ -1,7 +1,7 @@
 """
 title: Blackhole Actions
 author: open-webui-blackhole
-version: 0.1.0
+version: 0.1.1
 required_open_webui_version: 0.12.3
 description: Four per-message buttons for Blackhole — queue compaction, view memory, export it as markdown, and inspect the effective configuration.
 """

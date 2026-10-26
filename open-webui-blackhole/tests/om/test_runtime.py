@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import pytest
 from datetime import datetime
 from dataclasses import replace
@@ -38,6 +39,7 @@ from open_webui_blackhole.om.agents import observer as observer_mod
 from open_webui_blackhole.om.agents import reflector as reflector_mod
 from open_webui_blackhole.om.agents.observer import ObservationDraft, ObserverResult
 from open_webui_blackhole.om.agents.reflector import ReflectionDraft
+from open_webui_blackhole.om.model_call import AdapterCompletion
 from open_webui_blackhole.om.records import (
     active_observation_entries,
     observation_entry,
@@ -825,3 +827,203 @@ def test_timestamp_normalization(tmp_path):
 
 def test_retry_gate_constant():
     assert RETRY_GATE_SECONDS == 30
+
+
+# ── Reasoning-model workers: truncation / reasoning-only / one WARNING ───────
+
+
+#: The live failure on a reasoning worker: every token spent thinking, no answer.
+TRUNCATED = AdapterCompletion(
+    content="",
+    reasoning_content="thinking " * 500,
+    finish_reason="length",
+    usage={"completion_tokens": 4096, "completion_tokens_details": {"reasoning_tokens": 4096, "text_tokens": 0}},
+)
+REASONING_ONLY = AdapterCompletion(content="", reasoning_content='{"observations": []}', finish_reason="stop")
+
+
+class ScriptedCompletionAdapter:
+    """Returns a fixed completion per model id (default: ``default``); records attempts."""
+
+    def __init__(self, per_model: dict[str, object], default: object = "") -> None:
+        self.attempts: list[tuple[str, str]] = []
+        self._per_model = per_model
+        self._default = default
+
+    async def complete(self, model_id: str, messages: object, max_tokens: int, task: str) -> object:
+        self.attempts.append((model_id, task))
+        return self._per_model.get(model_id, self._default)
+
+
+def _blackhole_warnings(caplog):
+    return [r for r in caplog.records if r.levelno == logging.WARNING and "blackhole" in r.getMessage()]
+
+
+def _run(cfg, store, adapter, models, transcript=None):
+    d = deps(cfg, store, adapter, models=models, clock=lambda: 1000.0)
+    asyncio.run(run_cycle(CHAT, USER, CHAT_MODEL, transcript or make_transcript(n_entries=2, chars_per_entry=16_000), d))
+
+
+def test_truncated_observer_cools_model_warns_once_and_uses_fallback(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    store = SQLiteLedgerStore(str(tmp_path / "db.sqlite"))
+    cfg = make_config(observer=("xhtoken/spark", "good/model"))
+    adapter = ScriptedCompletionAdapter({"xhtoken/spark": TRUNCATED, "good/model": observer_json(["#0", "#1"])})
+    _run(cfg, store, adapter, {"xhtoken/spark": {}, "good/model": {}})
+    assert [m for m, t in adapter.attempts if t == "blackhole_observer"] == ["xhtoken/spark", "good/model"]
+    state = store.get_state(CHAT)
+    assert state.cooldowns["observer"]["xhtoken/spark"] == 1060.0
+    assert "good/model" not in state.cooldowns.get("observer", {})
+    assert [e.kind for e in store.list_entries(CHAT)] == ["observation", "observation"]
+    assert state.last_observer_checkpoint == 2
+    assert state.cursors.get("retry_gate_until", 0) == 0
+    warnings = _blackhole_warnings(caplog)
+    assert len(warnings) == 1
+    msg = warnings[0].getMessage()
+    assert "observer" in msg and "xhtoken/spark" in msg and "finish_reason=length" in msg
+    assert "1 candidate(s) failed" in msg and "recovered with good/model" in msg
+    assert "completion=4096 reasoning=4096 text=0" in msg
+
+
+def test_reasoning_only_inherited_model_is_cooled_and_retry_gated(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    store = SQLiteLedgerStore(str(tmp_path / "db.sqlite"))
+    cfg = make_config()  # inherit the chat model
+    _run(cfg, store, ScriptedCompletionAdapter({}, default=REASONING_ONLY), {CHAT_MODEL: {}})
+    state = store.get_state(CHAT)
+    assert store.list_entries(CHAT) == []
+    assert state.last_observer_checkpoint is None
+    # Inherited models are normally cooled only on cooldown-worthy failures; this is one.
+    assert state.cooldowns["observer"][CHAT_MODEL] == 1060.0
+    assert state.cursors["retry_gate_until"] == 1030.0
+    warnings = _blackhole_warnings(caplog)
+    assert len(warnings) == 1
+    assert "reasoning-only" in warnings[0].getMessage() and CHAT_MODEL in warnings[0].getMessage()
+    assert "produced no usable output" in warnings[0].getMessage()
+
+
+def test_multiple_failed_candidates_emit_one_aggregated_warning(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    store = SQLiteLedgerStore(str(tmp_path / "db.sqlite"))
+    cfg = make_config(observer=("a/one", "b/two", "c/three"))
+    adapter = ScriptedCompletionAdapter({}, default=TRUNCATED)
+    _run(cfg, store, adapter, {"a/one": {}, "b/two": {}, "c/three": {}})
+    warnings = _blackhole_warnings(caplog)
+    assert len(warnings) == 1
+    msg = warnings[0].getMessage()
+    assert all(m in msg for m in ("a/one", "b/two", "c/three"))
+    assert store.get_state(CHAT).cursors["retry_gate_until"] == 1030.0
+
+
+def test_malformed_json_is_an_info_skip_without_cooldown(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    store = SQLiteLedgerStore(str(tmp_path / "db.sqlite"))
+    cfg = make_config()
+    _run(cfg, store, ScriptedCompletionAdapter({}, default="not json at all"), {CHAT_MODEL: {}})
+    state = store.get_state(CHAT)
+    assert "observer" not in state.cooldowns
+    assert state.last_observer_checkpoint is None
+    assert state.cursors["retry_gate_until"] == 1030.0
+    assert _blackhole_warnings(caplog) == []
+    infos = [r for r in caplog.records if r.levelno == logging.INFO and "skipped" in r.getMessage()]
+    assert len(infos) == 1 and CHAT_MODEL in infos[0].getMessage()
+
+
+def test_failed_candidate_then_skip_still_warns_once(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    store = SQLiteLedgerStore(str(tmp_path / "db.sqlite"))
+    cfg = make_config(observer=("bad/model", "skipper/model"))
+    adapter = ScriptedCompletionAdapter({"bad/model": TRUNCATED, "skipper/model": "not json"})
+    _run(cfg, store, adapter, {"bad/model": {}, "skipper/model": {}})
+    warnings = _blackhole_warnings(caplog)
+    assert len(warnings) == 1 and "bad/model" in warnings[0].getMessage()
+
+
+def test_stage_exception_warning_omits_exception_text(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    store = SQLiteLedgerStore(str(tmp_path / "db.sqlite"))
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("[SQL: INSERT ...] [parameters: ('the user's secret chat text',)]")
+
+    d = deps(make_config(), store, RecordingAdapter(), models={CHAT_MODEL: {}}, clock=lambda: 1000.0, run_observer=boom)
+    asyncio.run(run_cycle(CHAT, USER, CHAT_MODEL, make_transcript(), d))
+    warnings = _blackhole_warnings(caplog)
+    assert len(warnings) == 1
+    msg = warnings[0].getMessage()
+    assert "RuntimeError" in msg and "secret chat text" not in msg
+
+
+def test_warning_reasons_are_single_line(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    store = SQLiteLedgerStore(str(tmp_path / "db.sqlite"))
+    cfg = make_config(observer=("nl/model",))
+    adapter = RecordingAdapter(exc=Exception("429 Too Many Requests\nline two\r\nline three"))
+    _run(cfg, store, adapter, {"nl/model": {}})
+    msg = _blackhole_warnings(caplog)[0].getMessage()
+    assert "\n" not in msg and "\r" not in msg
+
+
+def test_successful_first_candidate_emits_no_warning(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    store = SQLiteLedgerStore(str(tmp_path / "db.sqlite"))
+    _run(make_config(), store, ScriptedCompletionAdapter({}, default=observer_json(["#0"])), {CHAT_MODEL: {}})
+    assert _blackhole_warnings(caplog) == []
+    assert store.list_entries(CHAT)[0].kind == "observation"
+
+
+def test_cooled_or_unknown_candidates_emit_no_warning(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    store = SQLiteLedgerStore(str(tmp_path / "db.sqlite"))
+    state = store.get_state(CHAT)
+    state.cooldowns.setdefault("observer", {})["cooled/model"] = 1050.0
+    store.save_state(state)
+    cfg = make_config(observer=("missing/model", "cooled/model", "fresh/model"))
+    adapter = ScriptedCompletionAdapter({}, default=observer_json(["#0"]))
+    _run(cfg, store, adapter, {"cooled/model": {}, "fresh/model": {}})
+    assert [m for m, _ in adapter.attempts if _ == "blackhole_observer"] == ["fresh/model"]
+    assert _blackhole_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("worker,task", [
+    ("observer", "blackhole_observer"), ("reflector", "blackhole_reflector"), ("dropper", "blackhole_dropper"),
+])
+def test_every_worker_warns_with_its_own_name_and_model(tmp_path, caplog, worker, task):
+    caplog.set_level(logging.WARNING)
+    store = SQLiteLedgerStore(str(tmp_path / "db.sqlite"))
+    support = _seed_observations(store, 30)[0]  # enough for the reflector (12) and dropper (25) triggers
+    del support
+    chains = {"observer": (), "reflector": (), "dropper": ()}
+    chains[worker] = ("bad/" + worker,)
+    cfg = make_config(**chains)
+
+    class OneBadWorker:
+        def __init__(self):
+            self.attempts = []
+
+        async def complete(self, model_id, messages, max_tokens, t):
+            self.attempts.append((model_id, t))
+            if t == task:
+                return TRUNCATED
+            return {"blackhole_reflector": json.dumps({"reflections": [], "complete": True}),
+                    "blackhole_dropper": json.dumps({"ids": []})}.get(t, json.dumps({"observations": [], "complete": True}))
+
+    adapter = OneBadWorker()
+    # Small transcript: the observer only runs when it is the worker under test.
+    transcript = make_transcript(n_entries=2, chars_per_entry=16_000) if worker == "observer" else make_transcript(1, 10)
+    _run(cfg, store, adapter, {"bad/" + worker: {}, CHAT_MODEL: {}}, transcript)
+    assert (("bad/" + worker), task) in adapter.attempts
+    warnings = _blackhole_warnings(caplog)
+    assert len(warnings) == 1
+    msg = warnings[0].getMessage()
+    assert f"blackhole {worker} " in msg and "bad/" + worker in msg
+
+
+def test_long_provider_errors_are_bounded_in_the_warning(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    store = SQLiteLedgerStore(str(tmp_path / "db.sqlite"))
+    cfg = make_config(observer=("noisy/model",))
+    adapter = RecordingAdapter(exc=Exception("429 Too Many Requests " + "x" * 5000))
+    _run(cfg, store, adapter, {"noisy/model": {}})
+    warnings = _blackhole_warnings(caplog)
+    assert len(warnings) == 1 and len(warnings[0].getMessage()) < 400

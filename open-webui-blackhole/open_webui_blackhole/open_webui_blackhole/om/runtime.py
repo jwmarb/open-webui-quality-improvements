@@ -19,8 +19,9 @@ multi-batch, pending, or manual-mode state:
 Every store call runs on a worker thread (``asyncio.to_thread``); every state
 write re-reads the row, changes only ``last_observer_checkpoint`` /
 ``cooldowns`` / ``cursors``, and saves — so a concurrent ``force_compact`` set
-by the Action plugin is never clobbered. A stage never raises: failures log at
-debug level and set the retry gate; ``asyncio.CancelledError`` always
+by the Action plugin is never clobbered. A stage never raises: a stage whose
+candidates fail or give no usable output logs one WARNING (worker, models,
+reasons) and sets the retry gate; ``asyncio.CancelledError`` always
 propagates.
 
 Nothing here imports a host runtime.
@@ -38,6 +39,7 @@ from open_webui_blackhole.compile import estimate_tokens, text_of
 from open_webui_blackhole.config import BlackholeConfig
 from open_webui_blackhole.ledger import ChatState, LedgerStore
 from open_webui_blackhole.om import ModelCallResult, resolve_context_window
+from open_webui_blackhole.om.model_call import one_line
 from open_webui_blackhole.om.agents.common import observation_summary_line, reflection_summary_line
 from open_webui_blackhole.om.agents.dropper import run_dropper as _run_dropper
 from open_webui_blackhole.om.agents.observer import (
@@ -318,6 +320,35 @@ def _created_at(entry: object) -> float:
 # ── Shared candidate loop ────────────────────────────────────────────────────
 
 
+#: Longest provider error kept per candidate in the stage warning. Short on
+#: purpose: provider 4xx bodies can echo fragments of the (chat-derived) prompt.
+_WARN_REASON_CHARS = 160
+
+_log = logging.getLogger(__name__)
+
+
+def _reason(text: str) -> str:
+    """A log-safe reason: one line, bounded."""
+    return one_line(text, _WARN_REASON_CHARS)
+
+
+def _warn_stage(worker: str, chat_id: str, failures: Sequence[tuple[str, str]], succeeded_with: str | None) -> None:
+    """One WARNING for a stage whose model candidates failed.
+
+    Bounded and single-line: each reason is flattened and truncated, so a
+    provider error body or a long model chain cannot produce an oversized or
+    multi-line record.
+    """
+    if not failures:
+        return
+    attempts = "; ".join(f"{model_id}: {_reason(reason)}" for model_id, reason in failures)
+    if succeeded_with:
+        _log.warning("blackhole %s: %d candidate(s) failed for chat %s (recovered with %s): %s",
+                     worker, len(failures), chat_id, succeeded_with, attempts)
+    else:
+        _log.warning("blackhole %s produced no usable output for chat %s: %s", worker, chat_id, attempts)
+
+
 async def _run_worker_stage(
     *,
     deps: RuntimeDependencies,
@@ -332,7 +363,16 @@ async def _run_worker_stage(
 ) -> bool:
     """Drive the worker over its model candidates. Returns ``True`` on a
     successful (persisted) stage; ``False`` when the stage is skipped, fails,
-    or throws (all of which set the retry gate)."""
+    or throws (all of which set the retry gate).
+
+    Emits at most one WARNING per invocation, naming the worker and every
+    candidate whose model call failed, with the reason. A worker that skips
+    (returns ``None``: nothing to observe, or output that parsed but held
+    nothing valid) logs at INFO instead, since it is usually a permanent
+    property of the chunk rather than a model fault. Unknown models, cooled
+    candidates and a successful first candidate log nothing.
+    """
+    failures: list[tuple[str, str]] = []
     for model_id in resolve_model_candidates(worker, deps.config, chat_model_id):
         model = deps.models.get(model_id)
         if model is None:
@@ -343,11 +383,17 @@ async def _run_worker_stage(
         try:
             result = await call(model_id, context_window)
             if result is None:
+                _warn_stage(worker, chat_id, failures, None)
+                # call_model logs the specific cause (over budget / no JSON) at INFO
+                # just before; a skip with no model call has an empty chunk.
+                _log.info("blackhole %s skipped for chat %s (candidate %s): nothing recordable", worker, chat_id, model_id)
                 await _set_retry_gate(deps, chat_id, now)
                 return False
             if isinstance(result, ModelCallResult) and not result.ok:
+                failures.append((model_id, result.error or "model call failed"))
                 # A configured candidate cools on any failure; the inherited chat
-                # model only when the failure is cooldown-worthy.
+                # model only when the failure is cooldown-worthy (a truncated or
+                # reasoning-only answer is).
                 if chain or result.cooldown_worthy:
                     await _cool_candidate(deps, chat_id, worker, model_id, now)
                 continue
@@ -356,10 +402,17 @@ async def _run_worker_stage(
             await persist(result)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
+            # Class name only: persistence and agent exceptions can embed
+            # chat-derived text (e.g. SQL parameters).
+            failures.append((model_id, f"{type(exc).__name__} (see debug log)"))
+            _log.debug("blackhole %s stage error for chat %s on %s", worker, chat_id, model_id, exc_info=True)
+            _warn_stage(worker, chat_id, failures, None)
             await _set_retry_gate(deps, chat_id, now)
             return False
+        _warn_stage(worker, chat_id, failures, model_id)
         return True
+    _warn_stage(worker, chat_id, failures, None)
     await _set_retry_gate(deps, chat_id, now)
     return False
 
@@ -589,8 +642,8 @@ async def run_cycle(
 
     Order: bail on disabled memory; bail when the chat is already in flight;
     load the state and bail on the retry gate; then run the Observer, Reflector
-    and Dropper stages. Every store call runs on a thread; a stage failure logs
-    at debug level and sets the retry gate; ``asyncio.CancelledError``
+    and Dropper stages. Every store call runs on a thread; a failed model call logs
+    one WARNING per stage (a plain skip logs at INFO) and sets the retry gate; ``asyncio.CancelledError``
     propagates.
     """
     if not dependencies.config.memory.enabled:

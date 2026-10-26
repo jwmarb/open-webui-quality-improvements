@@ -78,10 +78,12 @@ All settings live in the **Filter's** settings (Valves). The other plugins read 
 | `preamble_token_budget` | `1500` | Size of the memory summary added to the context |
 | `observer_models` / `reflector_models` / `dropper_models` | empty | Comma-separated model ids tried in order; empty = the chat's own model |
 | `cooldown_seconds` | `60` | How long a failing worker model is skipped (minimum 30) |
+| `worker_disable_reasoning` | `true` | Ask worker models not to reason (`reasoning_effort: "none"`; `think: false` for Ollama models), so a cheap reasoning model answers instead of spending its whole budget thinking. A model that refuses the option (400/422) is retried once without it, and then sent without it for an hour |
 
 ## Known Limitations ⚠️
 
 - 💸 **Workers are billed model calls.** With empty model lists they use the chat's own model; point them at a cheap model.
+- 🧠 **Reasoning worker models.** A worker answer that is cut off (`finish_reason: length`) or holds only reasoning counts as a failure: that model is cooled for `cooldown_seconds` and the next one in its list is tried, and the server log gets one warning per worker run naming the models and reasons (`blackhole <worker> produced no usable output` when nothing worked, `… candidate(s) failed … (recovered with …)` when a fallback did). Keep `worker_disable_reasoning` on unless a worker model breaks without reasoning. Models served through the Responses API, and pipe or function models, may not report a cut-off answer, so it cannot be detected there. An Ollama model whose own params set Think overrides `think: false`.
 - 🔒 **Workers see the conversation.** They send chat text to whatever models you configure, so pick models you would trust with that chat.
 - 🔁 **Turn off Open WebUI's built-in context compaction** (`chat.context_compaction.enable`) when Blackhole is on, so that only one compactor runs.
 - 🧭 **`#N` numbering follows Open WebUI 0.12.3's message replay.** A future Open WebUI change to that replay could move references by a message or two.

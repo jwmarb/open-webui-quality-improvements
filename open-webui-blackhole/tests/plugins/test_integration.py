@@ -109,7 +109,7 @@ def test_complete_plugin_lifecycle(tmp_path):
     flt.valves = flt.Valves(compact_after_tokens=2000, observer_threshold_tokens=500)
     flt._store_factory = lambda: store
     flt._replay_factory = lambda: replay
-    flt._adapter_factory = lambda app, user: adapter
+    flt._adapter_factory = lambda app, user, *_a: adapter
 
     chain = _chain(32)
     meta = {"chat_id": CHAT_ID, "session_id": "s1", "message_id": "m31", "user_message_id": "m30"}

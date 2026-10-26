@@ -1,7 +1,7 @@
 # open_webui_blackhole — Core package of the Blackhole extension: deterministic compaction pipeline plus the observational-memory worker, host-neutral and stdlib-only at module level.
 
 ## OVERVIEW
-Inner Python package (22 .py files, v0.1.0 — `__init__.py:31`) of the Blackhole extension. Implements the compaction core (`compile/`), the session-aware observational-memory pipeline (`om/`: observer → reflector → dropper), the persistent ledger (`ledger.py`), the host bridge (`host.py`), typed config (`config.py`), the recall engine (`search.py`), and self-contained HTML panels (`render_html.py`). Module-level imports are stdlib (+httpx) only.
+Inner Python package (22 .py files, v0.1.1 — `__init__.py:31`) of the Blackhole extension. Implements the compaction core (`compile/`), the session-aware observational-memory pipeline (`om/`: observer → reflector → dropper), the persistent ledger (`ledger.py`), the host bridge (`host.py`), typed config (`config.py`), the recall engine (`search.py`), and self-contained HTML panels (`render_html.py`). Module-level imports are stdlib (+httpx) only.
 
 ## WHERE TO LOOK
 | Task | Path |
@@ -11,7 +11,7 @@ Inner Python package (22 .py files, v0.1.0 — `__init__.py:31`) of the Blackhol
 | Section extraction, dedup, noise filtering | compile/sections.py:55 |
 | Summary / brief building and formatting | compile/brief.py:294, :523 |
 | Message normalization (`normalize_messages`, `text_of`) | compile/normalize.py:365, :132 |
-| Model calls / host chat adapter | om/model_call.py:290 (`call_model`), :403 (`OpenWebUIChatAdapter`) |
+| Model calls / host chat adapter | om/model_call.py:354 (`call_model`), :551 (`OpenWebUIChatAdapter`) |
 | Worker entry points | om/agents/observer.py:619, reflector.py:381, dropper.py:398 |
 | Ledger store protocol + SQLite impl + OWUI store | ledger.py:102, :219, :852 |
 | Host transcript / replay / live chat ids | host.py:77, :97, :258 |

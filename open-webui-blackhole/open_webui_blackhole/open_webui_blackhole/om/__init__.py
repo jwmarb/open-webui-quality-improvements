@@ -20,6 +20,7 @@ Public API:
 from __future__ import annotations
 
 from open_webui_blackhole.om.model_call import (
+    AdapterCompletion,
     ChatAdapter,
     DEFAULT_CONTEXT_WINDOW,
     ModelCallError,
@@ -32,6 +33,7 @@ from open_webui_blackhole.om.model_call import (
     create_openwebui_adapter,
     is_cooldown_worthy_error,
     is_deterministic_error,
+    is_reasoning_option_rejection,
     is_retryable_error,
     mark_cooldown,
     parse_json_lenient,
@@ -40,6 +42,7 @@ from open_webui_blackhole.om.model_call import (
 )
 
 __all__ = [
+    "AdapterCompletion",
     "ChatAdapter",
     "DEFAULT_CONTEXT_WINDOW",
     "ModelCallError",
@@ -52,6 +55,7 @@ __all__ = [
     "create_openwebui_adapter",
     "is_cooldown_worthy_error",
     "is_deterministic_error",
+    "is_reasoning_option_rejection",
     "is_retryable_error",
     "mark_cooldown",
     "parse_json_lenient",

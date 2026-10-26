@@ -540,6 +540,12 @@ def test_bundle_is_deterministic_and_covers_the_package() -> None:
     assert inst.replace_imports(a) == a, "Open WebUI's import rewrite must not alter the bundle"
 
 
+def test_bundle_carries_current_core_version() -> None:
+    # A newer core must replace the live one: bootstrap compares this tuple.
+    assert "_BLACKHOLE_BUNDLE_VERSION = (0, 1, 1)" in inst.build_bundle()
+    assert inst.core_version(inst.core_sources()) == (0, 1, 1)
+
+
 BUNDLE_PROBE = r"""
 import asyncio, base64, hashlib, importlib.util, json, sys, types, zlib
 sys.modules['open_webui'] = None          # no host: the plain-import fallback paths
@@ -620,7 +626,7 @@ def test_bundled_plugins_load_without_the_package_installed(tmp_path) -> None:
                             cwd=tmp_path, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr[-3000:]
     out = json.loads(result.stdout.strip().splitlines()[-1])
-    assert out == {"core": True, "one_task_set": True, "origin": True, "version": "0.1.0", "no_inherited_future": True,
+    assert out == {"core": True, "one_task_set": True, "origin": True, "version": "0.1.1", "no_inherited_future": True,
                    "frontmatter_title": True, "broken_restored": True, "broken_plugin_loads_as_noop": True,
                    "downgrade_refused": True, "replaced": True, "task_carried": True, "guard_shared": True,
                    "guard_release_seen": True}, out

@@ -1,7 +1,7 @@
 """
 title: Blackhole Recall
 author: open-webui-blackhole
-version: 0.1.0
+version: 0.1.1
 required_open_webui_version: 0.12.3
 description: Hybrid text/regex search over the current chat history with #N drill-down, touched-file aggregation, and ledger memory-id lookup.
 """
