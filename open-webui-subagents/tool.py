@@ -366,6 +366,7 @@ class RunRecord:
     health_check_run: Optional[str] = None
     stall_checked: bool = False
     context: str = ""
+    terminal_id: Optional[str] = None  # inherited parent terminal; validated per-turn (see OpenWebUIEffects._terminal_usable)
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -383,6 +384,8 @@ class RunRecord:
             return None
         if not isinstance(rec.health_check_of, (str, type(None))):
             rec.health_check_of = None
+        if not isinstance(rec.terminal_id, (str, type(None))):
+            rec.terminal_id = None
         return rec
 
 
@@ -878,9 +881,34 @@ class OpenWebUIEffects:
         await Chats.upsert_message_to_chat_by_id_and_message_id(
             child_chat_id, assistant_id, {"content": "", "output": [], "error": None, "done": False, "model": model_id})
 
+    async def _terminal_usable(self, user, terminal_id: str) -> bool:
+        """Whether terminal_id can be attached to a child turn: configured, enabled, exposed for
+        chat, and accessible to the run's owner. Mirrors get_terminal_tools' pre-conditions
+        (utils/tools.py) so the middleware never 503s on a stale connection. Any error degrades
+        to "no terminal" (with a log line) rather than failing the turn."""
+        try:
+            from open_webui.models.config import Config
+            from open_webui.models.groups import Groups
+            from open_webui.utils.access_control import has_connection_access
+            from open_webui.utils.terminals import terminal_context_available
+
+            connections = await Config.get("terminal_server.connections", []) or []
+            connection = next((c for c in connections if isinstance(c, dict) and c.get("id") == terminal_id), None)
+            if connection is None or not connection.get("enabled", True):
+                return False
+            if not terminal_context_available(connection, "chat"):
+                return False
+            user_group_ids = {g.id for g in await Groups.get_groups_by_member_id(user.id, include_inherited=True)}
+            return await has_connection_access(user, connection, user_group_ids)
+        except Exception:
+            log.warning("subagents: terminal %r not usable for user %s; continuing without terminal",
+                        terminal_id, getattr(user, "id", "?"), exc_info=True)
+            return False
+
     async def run_turn(self, rec: RunRecord, model_id: str, user_id_msg: str, assistant_id: str,
                        messages: list[dict], tool_ids: list[str], skill_ids: list[str], filter_ids: list[str],
-                       max_iterations: int, system_prompt: str = "", features: Optional[dict] = None) -> dict:
+                       max_iterations: int, system_prompt: str = "", features: Optional[dict] = None,
+                       default_terminal: str = "") -> dict:
         """One child completion through Open WebUI's own pipeline; awaits the turn (measured)."""
         from open_webui.models.chats import Chats
         from open_webui.models.users import Users
@@ -903,6 +931,16 @@ class OpenWebUIEffects:
             "tool_ids": tool_ids, "skill_ids": skill_ids, "filter_ids": filter_ids,
             "features": dict(features or {}), "files": [], "variables": {},
         }
+        # Open WebUI attaches terminal tools only when the form carries a terminal_id the middleware
+        # can resolve (utils/middleware.py -> get_terminal_tools), and re-raises any resolution error
+        # as an HTTP 503. Inherit the parent's terminal, fall back to the configured default, and
+        # attach only a terminal the run's owner can actually use, so a stale, disabled, or
+        # access-restricted id degrades to "no terminal" instead of failing the turn.
+        for candidate in (rec.terminal_id, default_terminal):
+            candidate = (candidate or "").strip()
+            if candidate and await self._terminal_usable(user, candidate):
+                form["terminal_id"] = candidate
+                break
         await self.request.app.state.CHAT_COMPLETION_HANDLER(req, form, user=user)
         msg = await Chats.get_message_by_id_and_message_id(rec.child_chat_id, assistant_id) or {}
         err = msg.get("error")
@@ -1023,6 +1061,7 @@ class Limits:
     interrupt_timeout_seconds: int = 30
     panel_refresh_seconds: int = 3
     health_checks: bool = True
+    default_terminal: str = ""  # configured terminal_server connection id, used when the parent's terminal is absent or unusable
 
 
 class Runtime:
@@ -1148,7 +1187,8 @@ class Runtime:
             run_id=make_run_id(set(self.runs) | indexed), agent=agent.name, model_id=agent.model_id, task=task.strip(),
             owner_user_id=user["id"], parent_chat_id=parent_chat_id, parent_message_id=parent_message_id,
             child_chat_id=_uuid(), lineage=lineage, started_at=now, last_activity_at=now,
-            fallback_chain=chain, health_check_of=system_origin, context=context or "")
+            fallback_chain=chain, health_check_of=system_origin, context=context or "",
+            terminal_id=snapshot.get("terminal_id"))
         can_delegate = [a.name for a in spawnable_agents(agents, [*lineage, agent.name])]
         prompt = child_prompt(rec.task, rec.context, agent, lineage, can_delegate)
         try:
@@ -1260,7 +1300,8 @@ class Runtime:
             system = agent.system_prompt if model_id != agent.model_id else ""
             outcome = await fx.run_turn(rec, model_id, um, am, messages, tool_ids, agent.skill_ids, agent.filter_ids,
                                         self.limits.max_iterations, system,
-                                        features=agent_features(agent, await fx.code_interpreter_engine()))
+                                        features=agent_features(agent, await fx.code_interpreter_engine()),
+                                        default_terminal=self.limits.default_terminal)
             if not outcome["error"] or rec.model_index + 1 >= len(rec.fallback_chain) or rec.status != "running":
                 return outcome
             rec.model_index += 1
@@ -1314,7 +1355,11 @@ class Runtime:
             user = {"id": target.owner_user_id}
             hc, err = await self.spawn(fx, agent_name=HEALTHCHECK_AGENT, task=build_healthcheck_task(target, trigger, excerpt),
                                        context="", model="", user=user, parent_chat_id=target.parent_chat_id,
-                                       parent_message_id=target.parent_message_id, snapshot={}, system_origin=target.run_id)
+                                       parent_message_id=target.parent_message_id,
+                                       # Merge, don't replace: a truthy snapshot overwrites the parent's wake
+                                       # context in Runtime.snapshots, which the next briefing wake would use.
+                                       snapshot={**(self.snapshots.get(target.parent_chat_id) or {}), "terminal_id": target.terminal_id},
+                                       system_origin=target.run_id)
             if hc is None:
                 return False
             target.health_check_run = hc.run_id
@@ -1678,6 +1723,7 @@ class Tools:
         panel_refresh_seconds: int = Field(default=3, description="Live panel refresh interval (needs iframe same-origin).")
         health_checks: bool = Field(default=True, description="Diagnose stalled or answerless runs with the healthcheck agent.")
         show_panel: bool = Field(default=True, description="Show the inline subagent panel when a run is spawned.")
+        default_terminal: str = Field(default="", description="terminal_server connection id (Admin Panel -> Terminals) attached to subagent runs when the parent chat's terminal is absent or unusable. The connection must be enabled, exposed for chat, and accessible to each run's owner, otherwise the id is skipped silently. Subagents get their own session on the terminal server, not the parent's live shell.")
 
     def __init__(self):
         self.valves = self.Valves()
@@ -1693,7 +1739,8 @@ class Tools:
         rt = _runtime()
         v = self.valves
         rt.limits = Limits(v.max_concurrent, v.max_iterations, v.max_turns, v.max_output, v.liveness_seconds,
-                           v.stall_seconds, v.interrupt_timeout_seconds, v.panel_refresh_seconds, v.health_checks)
+                           v.stall_seconds, v.interrupt_timeout_seconds, v.panel_refresh_seconds, v.health_checks,
+                           default_terminal=v.default_terminal)
         return rt
 
     @staticmethod

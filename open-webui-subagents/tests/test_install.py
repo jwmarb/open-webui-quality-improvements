@@ -340,6 +340,8 @@ def test_fresh_install(src) -> None:
             want = expected_model(name)
             check(body == want, f"install: exact model payload for {body['id']}",
                   json.dumps({k: (body.get(k), want.get(k)) for k in want if body.get(k) != want.get(k)})[:400])
+        check(all("capabilities" not in b["meta"] for b in created),
+              "install: no model takes ownership of terminal capability (Open WebUI defaults it to true)")
         check(state.config == {**CONFIG, "ENABLE_SUBAGENTS": False},
               "builtin: only ENABLE_SUBAGENTS changed, every other field preserved", str(state.config))
         cfg_posts = [b for m, p, b in state.writes() if p == "/api/v1/configs/subagents"]

@@ -159,6 +159,13 @@ check("record: bad status rejected", T.RunRecord.from_json({**r.to_json(), "stat
 check("record: non-string health_check_of dropped", T.RunRecord.from_json({**r.to_json(), "health_check_of": 5}).health_check_of is None)
 check("record: unknown keys ignored", T.RunRecord.from_json({**r.to_json(), "future_field": 1}) is not None)
 check("record: not a dict", T.RunRecord.from_json("x") is None)
+# terminal_id is part of the persistence path (child-chat meta["subagent_run"])
+rec_t = rec(terminal_id="terminal-parent")
+r3 = T.RunRecord.from_json(json.loads(json.dumps(rec_t.to_json())))
+check("record: terminal_id round-trips", r3.terminal_id == "terminal-parent" and r3 == rec_t, r3.terminal_id)
+legacy = rec_t.to_json(); legacy.pop("terminal_id")
+check("record: legacy record without terminal_id loads as None", T.RunRecord.from_json(legacy).terminal_id is None)
+check("record: non-string terminal_id normalized to None", T.RunRecord.from_json({**rec_t.to_json(), "terminal_id": 5}).terminal_id is None)
 
 ids = iter(["0001", "0001", "0002"])
 check("run id: collision retried", T.make_run_id({"sub-0001"}, lambda: next(ids)) == "sub-0002")

@@ -129,6 +129,7 @@ re-run the installer. Any other workspace model becomes an agent when you give i
 
 ### Valves 🔧
 
+Subagent runs inherit the parent chat's selected terminal at spawn time (the subagent gets its own session on that terminal server, not the parent's live shell). When the parent has no terminal — or its terminal is disabled, removed, or inaccessible to the run's owner — the configured `default_terminal` is used instead.
 | Valve | Default | Description |
 | --- | --- | --- |
 | `max_concurrent` | 20 | Running agents per server process (-1 = unlimited) |
@@ -139,6 +140,7 @@ re-run the installer. Any other workspace model becomes an agent when you give i
 | `liveness_seconds` | 60 | Liveness tick (stalls, orphans, retrying failed briefings) |
 | `interrupt_timeout_seconds` | 30 | How long `interrupt` waits for the agent to go idle |
 | `health_checks` / `show_panel` | on | Toggle diagnosis and the inline panel |
+| `default_terminal` | (empty) | `terminal_server` connection id (Admin Panel → Terminals) attached to subagent runs when the parent chat's terminal is absent or unusable; must be enabled, exposed for chat, and accessible to the run's owner — ids that do not resolve are skipped silently (no HTTP 503) |
 
 ## Testing 🧪
 

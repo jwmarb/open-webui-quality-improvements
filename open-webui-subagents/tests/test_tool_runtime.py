@@ -125,9 +125,10 @@ class FakeEffects:
     async def retarget_turn(self, child_chat_id, assistant_id, model_id):
         self._msgs(child_chat_id)[assistant_id].update({"content": "", "error": None, "done": False})
 
-    async def run_turn(self, rec, model_id, um, am, messages, tool_ids, skill_ids, filter_ids, max_iterations, system_prompt="", features=None):
+    async def run_turn(self, rec, model_id, um, am, messages, tool_ids, skill_ids, filter_ids, max_iterations, system_prompt="", features=None, default_terminal=""):
         self.calls.append({"features": dict(features or {}), "run": rec.run_id, "model": model_id, "tool_ids": tool_ids, "skill_ids": skill_ids,
-                           "filter_ids": filter_ids, "prompt": messages[-1]["content"], "n_messages": len(messages), "system": system_prompt})
+                           "filter_ids": filter_ids, "prompt": messages[-1]["content"], "n_messages": len(messages), "system": system_prompt,
+                           "default_terminal": default_terminal, "terminal_id": rec.terminal_id})
         self.active.add(rec.child_chat_id)
         try:
             out = self.script(rec, model_id, messages)
@@ -193,7 +194,7 @@ def fresh(script, **kw):
 
 async def spawn(rt, fx, agent="researcher", task="Find X", parent="parent", user="u1", **kw):
     return await rt.spawn(fx, agent_name=agent, task=task, context=kw.get("context", ""), model=kw.get("model", ""),
-                          user={"id": user}, parent_chat_id=parent, parent_message_id="a0", snapshot={"model_id": "base"},
+                          user={"id": user}, parent_chat_id=parent, parent_message_id="a0", snapshot=kw.get("snapshot", {"model_id": "base"}),
                           system_origin=kw.get("system_origin"))
 
 
@@ -476,7 +477,7 @@ async def scenario_orphan_after_restart():
     await settle(rt, fx)
     # Simulate a restart: a persisted *running* record, nothing in-process.
     stale = copy.deepcopy(fx.chats[rec.child_chat_id].meta["subagent_run"])
-    stale.update(run_id="sub-beef", status="running", finished_at=None, answered=False, result=None)
+    stale.update(run_id="sub-beef", status="running", finished_at=None, answered=False, result=None, terminal_id="terminal-parent")
     fx.chats["orphan-child"] = Chat("orphan-child", "u1", meta={"internal": True, "type": "subagent", "subagent_run": {**stale, "child_chat_id": "orphan-child"}},
                                     chat={"history": {"currentId": None, "messages": {}}})
     fx.chats["parent"].meta["subagent_runs"]["sub-beef"] = "orphan-child"
@@ -489,6 +490,7 @@ async def scenario_orphan_after_restart():
     await asyncio.sleep(0.15)
     o = rt2.runs["sub-beef"]
     check("restart: orphan marked failed with cause", o.status == "failed" and o.cause == "orphaned")
+    check("restart: terminal selection survives the restart", o.terminal_id == "terminal-parent", o.terminal_id)
     check("restart: finished run untouched", rt2.runs[rec.run_id].status == "done")
     check("restart: orphan briefed", any("sub-beef" in b["run_ids"] for b in fx.briefings))
 
@@ -993,8 +995,172 @@ async def scenario_cancelled_is_prunable():
     check("prune: a cancelled run is pruned too", rec.run_id not in rt.effects)
 
 
+async def scenario_terminal_inheritance():
+    rt, fx = fresh(answer("<result>ok</result>"))
+    rec, err = await spawn(rt, fx, snapshot={"model_id": "base", "terminal_id": "terminal-parent"})
+    check("terminal: spawn captures the parent's terminal", err == "" and rec.terminal_id == "terminal-parent", err)
+    check("terminal: inherited terminal persisted in child-chat meta",
+          fx.chats[rec.child_chat_id].meta["subagent_run"]["terminal_id"] == "terminal-parent")
+    await settle(rt, fx)
+    check("terminal: every turn sees the inherited id with the (empty) default",
+          len(fx.calls) > 0 and all(c["terminal_id"] == "terminal-parent" and c["default_terminal"] == "" for c in fx.calls),
+          fx.calls)
+
+
+async def scenario_terminal_default_threaded():
+    rt, fx = fresh(answer("<result>ok</result>"))
+    rt.limits.default_terminal = "terminal-default"
+    rec, _ = await spawn(rt, fx)
+    await settle(rt, fx)
+    check("terminal: configured default threaded on every turn, inherited id stays None",
+          len(fx.calls) > 0 and all(c["default_terminal"] == "terminal-default" and c["terminal_id"] is None for c in fx.calls),
+          fx.calls)
+
+
+async def scenario_terminal_healthcheck_inherits():
+    def script(rec, model, msgs):
+        if rec.agent == "healthcheck":
+            return {"text": "<result>1. idle 2. rambled 3. none 4. respawn</result>"}
+        return {"text": ""}  # never answers
+    rt, fx = fresh(script)
+    rec, _ = await spawn(rt, fx, snapshot={"model_id": "base", "terminal_id": "terminal-parent"})
+    await settle(rt, fx)
+    hc = rt.runs.get(rec.health_check_run or "")
+    check("terminal: healthcheck inherits the target's terminal",
+          hc is not None and hc.terminal_id == "terminal-parent", hc.terminal_id if hc else None)
+    check("terminal: healthcheck merge keeps the parent's wake snapshot intact",
+          (rt.snapshots.get("parent") or {}).get("model_id") == "base"
+          and (rt.snapshots.get("parent") or {}).get("terminal_id") == "terminal-parent",
+          rt.snapshots.get("parent"))
+
+
+async def scenario_open_webui_effects_terminal_form():
+    import sys
+    import types
+
+    calls = []
+
+    async def handler(req, form, user=None):
+        calls.append(form)
+
+    request = types.SimpleNamespace(app=types.SimpleNamespace(
+        state=types.SimpleNamespace(CHAT_COMPLETION_HANDLER=handler)))
+
+    flags = {"internal": None}
+
+    async def build_request(req, user_id, internal=False):
+        flags["internal"] = internal
+        return types.SimpleNamespace(state=types.SimpleNamespace(max_tool_call_iterations=0, chat_context=None))
+
+    async def get_message(chat_id, assistant_id):
+        return {"content": "<result>done</result>", "done": True, "error": None}
+
+    owner = types.SimpleNamespace(id="u1", role="user")
+
+    async def get_user(user_id):
+        return owner
+
+    async def get_groups(user_id, include_inherited=False):
+        return []
+
+    async def has_access(u, connection, group_ids=None):
+        return connection.get("_accessible", True)
+
+    def ctx_available(connection, context):
+        return connection.get("_ctx", True)
+
+    conn = {"ids": [], "raise": False}
+
+    async def config_get(key, default=None):
+        if conn["raise"]:
+            raise RuntimeError("config down")
+        return conn["ids"]
+
+    stubs = {}
+    for name in ["open_webui", "open_webui.models", "open_webui.models.chats", "open_webui.models.users",
+                 "open_webui.models.config", "open_webui.models.groups", "open_webui.utils",
+                 "open_webui.utils.subagents", "open_webui.utils.access_control", "open_webui.utils.terminals"]:
+        stubs[name] = sys.modules.get(name)
+        if name not in sys.modules:
+            sys.modules[name] = types.ModuleType(name)
+    sys.modules["open_webui.models.chats"].Chats = types.SimpleNamespace(
+        get_message_by_id_and_message_id=get_message)
+    sys.modules["open_webui.models.users"].Users = types.SimpleNamespace(get_user_by_id=get_user)
+    sys.modules["open_webui.models.config"].Config = types.SimpleNamespace(get=config_get)
+    sys.modules["open_webui.models.groups"].Groups = types.SimpleNamespace(get_groups_by_member_id=get_groups)
+    sys.modules["open_webui.utils.subagents"]._build_request = build_request
+    sys.modules["open_webui.utils.access_control"].has_connection_access = has_access
+    sys.modules["open_webui.utils.terminals"].terminal_context_available = ctx_available
+
+    def mkrec(terminal_id):
+        return T.RunRecord(run_id="sub-0123", agent="researcher", model_id="subagent-researcher", task="t",
+                           owner_user_id="u1", parent_chat_id="p", parent_message_id="m",
+                           child_chat_id="c", lineage=[], terminal_id=terminal_id)
+
+    def usable(cid, **overrides):
+        d = {"id": cid, "enabled": True, "_accessible": True, "_ctx": True}
+        d.update(overrides)
+        return d
+
+    try:
+        fx = T.OpenWebUIEffects(request)
+        msgs = [{"role": "user", "content": "hi"}]
+
+        async def turn(terminal_id, default_terminal=""):
+            calls.clear()
+            await fx.run_turn(mkrec(terminal_id), "subagent-researcher", "um", "am", msgs,
+                              ["subagents"], [], [], 10, default_terminal=default_terminal)
+            return calls[0]
+
+        conn["ids"] = [usable("terminal-parent"), usable("terminal-default")]
+        check("effects form: inherited terminal wins over the default",
+              (await turn("terminal-parent", "terminal-default")).get("terminal_id") == "terminal-parent")
+
+        check("effects form: falls back to the configured default",
+              (await turn(None, "terminal-default")).get("terminal_id") == "terminal-default")
+
+        check("effects form: no sources -> no terminal_id key", "terminal_id" not in await turn(None))
+
+        conn["ids"] = [usable("terminal-default")]
+        check("effects form: stale inherited id falls back to the usable default",
+              (await turn("terminal-parent", "terminal-default")).get("terminal_id") == "terminal-default")
+        check("effects form: stale inherited id with no default is omitted", "terminal_id" not in await turn("terminal-parent"))
+
+        conn["ids"] = [usable("terminal-parent", enabled=False)]
+        check("effects form: disabled connection is omitted", "terminal_id" not in await turn("terminal-parent"))
+
+        conn["ids"] = [usable("terminal-parent", _accessible=False)]
+        check("effects form: access-restricted connection is omitted", "terminal_id" not in await turn("terminal-parent"))
+
+        conn["ids"] = [usable("terminal-parent", _ctx=False)]
+        check("effects form: not-exposed-for-chat connection is omitted", "terminal_id" not in await turn("terminal-parent"))
+
+        conn["ids"] = ["garbage", None, usable("terminal-default")]
+        check("effects form: non-dict entries ignored, valid default still attached",
+              (await turn(None, "terminal-default")).get("terminal_id") == "terminal-default")
+
+        check("effects form: whitespace-only inherited id falls through to the default",
+              (await turn("  ", "terminal-default")).get("terminal_id") == "terminal-default")
+
+        conn["ids"] = [usable("terminal-default")]
+        conn["raise"] = True
+        check("effects form: config failure degrades to no terminal", "terminal_id" not in await turn(None, "terminal-default"))
+        conn["raise"] = False
+
+        check("effects form: request is built internal", flags["internal"] is True)
+    finally:
+        for name, old in stubs.items():
+            if old is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old
+
+
+
 async def main():
     for s in [scenario_basic, scenario_fanout, scenario_nudge_and_continue, scenario_nudge_ignored_salvage, scenario_fallback,
+              scenario_terminal_inheritance, scenario_terminal_default_threaded, scenario_terminal_healthcheck_inherits,
+              scenario_open_webui_effects_terminal_form,
               scenario_all_fail, scenario_message_inbox, scenario_cancel, scenario_user_stop, scenario_interrupt,
               scenario_health_check, scenario_health_check_deferral, scenario_health_check_missing, scenario_refusals, scenario_nesting, scenario_delegate_then_wait,
               scenario_orphan_after_restart, scenario_startup_sweep, scenario_ownership_and_tools_surface, scenario_report_midrun, scenario_stall,
