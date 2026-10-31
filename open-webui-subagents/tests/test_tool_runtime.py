@@ -12,8 +12,17 @@ import copy
 import importlib.util
 import json
 import pathlib
+import re
 import sys
+import time
 import uuid
+import contextlib
+import contextlib
+import shutil
+import subprocess
+import tempfile
+import types
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("subagents_tool_rt", ROOT / "tool.py")
@@ -41,8 +50,25 @@ def agent_model(name, callable_by=None, fallbacks=None, prompt=None):
 
 
 class Chat:
+    """Stand-in for a ChatModel. `lock_blob` makes any read of `.chat` observable, so a
+    scenario can prove the path it exercises stayed meta-only."""
+
     def __init__(self, id, user_id, meta=None, chat=None):
-        self.id, self.user_id, self.meta, self.chat = id, user_id, meta or {}, chat or {"history": {"messages": {}}}
+        self.id, self.user_id, self.meta = id, user_id, meta or {}
+        self._chat = chat if chat is not None else {"history": {"messages": {}}}
+        self.lock_blob = False
+        self.blob_reads = 0
+
+    @property
+    def chat(self):
+        if self.lock_blob:
+            self.blob_reads += 1
+        return self._chat
+
+    @chat.setter
+    def chat(self, value):
+        self._chat = value
+
 
 
 class FakeEffects:
@@ -63,6 +89,16 @@ class FakeEffects:
         self.tasks: dict[str, asyncio.Task] = {}
         self.embeds: dict[tuple, list] = {}
         self.ci_engine = ""
+        # Read accounting: the whole point of the meta-only/cheap reads is which of these
+        # methods a scenario is allowed to touch, so the counters are assertions' inputs.
+        self.get_chat_calls = 0                 # FULL chat reads (blob)
+        self.chat_meta_calls = 0                # one-chat meta reads
+        self.chat_metas_calls = 0               # batched meta reads
+        self.chat_metas_chunks: list[list[str]] = []
+        self.side_table_reads = 0               # chat_message side-table reads
+        self.child_messages_calls = 0           # full-chat (blob) transcript reads
+        self.no_side_table: set[str] = set()    # chats the side table does not know (forks/older)
+        self.no_side_table: set[str] = set()    # chats the side table does not know (forks/older)
 
     async def code_interpreter_engine(self):
         return self.ci_engine
@@ -76,20 +112,61 @@ class FakeEffects:
             "q0": {"id": "q0", "parentId": None, "childrenIds": ["a0"], "role": "user", "content": "hi"},
             "a0": {"id": "a0", "parentId": "q0", "childrenIds": [], "role": "assistant", "content": "ok", "done": True, "model": "base"}}}})
 
-    async def load_agents(self):
+    async def load_agents(self, *, force=False):
+        self.agent_reads = getattr(self, "agent_reads", 0) + 1
         return [a for a in (T.parse_agent_definition(m) for m in self.models) if a]
 
     async def get_chat(self, chat_id):
+        self.get_chat_calls += 1
         return self.chats.get(chat_id)
+
+    # --- meta-only reads (mirror of OpenWebUIEffects.chat_meta / chat_metas) ----
+    async def chat_meta(self, chat_id):
+        self.chat_meta_calls += 1
+        c = self.chats.get(chat_id)
+        return None if c is None else (c.user_id, copy.deepcopy(c.meta))
+
+    async def chat_metas(self, chat_ids):
+        self.chat_metas_calls += 1
+        self.chat_metas_chunks.append(list(chat_ids))
+        return {i: (self.chats[i].user_id, copy.deepcopy(self.chats[i].meta))
+                for i in chat_ids if i in self.chats}
+
+    # --- cheap transcript reads (mirror of recent_assistant_texts / recent_transcript) --
+    def _side_table(self, chat_id):
+        """Messages of the current branch in creation order, as the chat_message table has them."""
+        if chat_id in self.no_side_table:
+            return []
+        c = self.chats.get(chat_id)
+        if c is None:
+            return []
+        hist = c.chat["history"]
+        return self._list(chat_id, hist["currentId"])
+
+    async def recent_assistant_texts(self, chat_id, limit):
+        self.side_table_reads += 1
+        msgs = [m for m in self._side_table(chat_id) if m.get("role") == "assistant"]
+        return [T.visible_text_of(m) for m in msgs[-max(1, int(limit)):]]
+
+    async def recent_transcript(self, chat_id, limit):
+        self.side_table_reads += 1
+        return [m for m in self._side_table(chat_id)
+                if m.get("role") in ("user", "assistant")][-max(1, int(limit)):]
 
     async def update_chat_meta(self, chat_id, mutate):
         c = self.chats.get(chat_id)
         if c is None:
             return False
-        meta = copy.deepcopy(c.meta)
-        mutate(meta)
-        c.meta = meta
+        # Meta-only write: locking the blob makes any blob read observable to a test.
+        c.lock_blob = True
+        try:
+            meta = copy.deepcopy(c.meta)
+            mutate(meta)
+            c.meta = meta
+        finally:
+            c.lock_blob = False
         return True
+
 
     def _msgs(self, chat_id):
         return self.chats[chat_id].chat["history"]["messages"]
@@ -141,6 +218,7 @@ class FakeEffects:
         return out
 
     async def child_messages(self, child_chat_id):
+        self.child_messages_calls += 1
         hist = self.chats[child_chat_id].chat["history"]
         return self._list(child_chat_id, hist["currentId"])
 
@@ -216,7 +294,11 @@ async def scenario_basic():
     rt, fx = fresh(answer("Here. <result>X is 42</result>"))
     rec, err = await spawn(rt, fx)
     check("spawn: returns a record at once", rec is not None and err == "" and rec.status == "running", err)
-    check("spawn: parent index written", fx.chats["parent"].meta["subagent_runs"] == {rec.run_id: rec.child_chat_id})
+    entry = fx.chats["parent"].meta["subagent_runs"][rec.run_id]
+    check("spawn: parent index entry is a status snapshot carrying the child chat",
+          T.index_entry_chat_id(entry) == rec.child_chat_id and T.index_entry_status(entry) == "running"
+          and entry["agent"] == rec.agent and entry["started_at"] == rec.started_at
+          and "result" not in json.dumps(entry), entry)
     check("spawn: child is internal + carries the run", fx.chats[rec.child_chat_id].meta["internal"] is True and
           fx.chats[rec.child_chat_id].meta["subagent_run"]["run_id"] == rec.run_id)
     await settle(rt, fx)
@@ -801,15 +883,13 @@ async def scenario_interrupt_timeout():
 
 async def scenario_health_check_spawn_raises():
     rt, fx = fresh(answer(""))
-    orig = fx.child_messages
-    calls = {"n": 0}
 
-    async def flaky(cid):
-        calls["n"] += 1
-        if calls["n"] >= 2:  # _finish reads once; the health check's excerpt read fails
-            raise RuntimeError("db hiccup")
-        return await orig(cid)
-    fx.child_messages = flaky
+    async def no_read(*a, **k):
+        raise RuntimeError("db hiccup")
+
+    # Both transcript reads fail: the side table and the blob it falls back to.
+    fx.recent_transcript = no_read
+    fx.child_messages = no_read
     rec, _ = await spawn(rt, fx)
     await settle(rt, fx)
     check("health check failure: the target is still briefed", rec.status == "done" and len(fx.briefings) == 1, (rec.status, fx.briefings))
@@ -1157,6 +1237,525 @@ async def scenario_open_webui_effects_terminal_form():
 
 
 
+# --- the cheap read/write paths, against the production Effects code ---------
+# tool.py imports sqlalchemy and the open_webui models lazily inside each method, so the
+# statements can be inspected without a database: these fakes record WHICH COLUMNS the
+# production code asks for. That is the whole performance fix, and an accidental
+# `select(Chat)` or `.values(chat=...)` is exactly the regression worth failing on.
+
+class _Node:
+    """Stand-in for a SQLAlchemy column expression; records the chain it went through."""
+
+    def __init__(self, text):
+        self.text = text
+
+    def __getitem__(self, key):
+        return _Node(f"{self.text}[{key!r}]")
+
+    def __eq__(self, other):
+        return _Node(f"{self.text} == {other!r}")
+
+    def __hash__(self):
+        return hash(self.text)
+
+    def in_(self, values):
+        return _Node(f"{self.text}.in_({list(values)!r})")
+
+    def desc(self):
+        return _Node(f"{self.text}.desc()")
+
+    def as_boolean(self):
+        return _Node(f"{self.text}.as_boolean()")
+
+    def as_string(self):
+        return _Node(f"{self.text}.as_string()")
+
+    def is_(self, value):
+        return _Node(f"{self.text}.is_({value!r})")
+
+    def __repr__(self):
+        return self.text
+
+
+class _Table:
+    def __init__(self, name):
+        self.name = name
+
+    def __getattr__(self, item):
+        return _Node(f"{self.name}.{item}")
+
+
+class _Stmt:
+    def __init__(self, kind, parts):
+        self.kind, self.parts = kind, list(parts)
+        self.notes, self.set_values = [], {}
+
+    def where(self, *a):
+        self.notes.append("where:" + ",".join(repr(x) for x in a))
+        return self
+
+    def filter(self, *a):
+        return self.where(*a)
+
+    def order_by(self, *a):
+        self.notes.append("order_by:" + ",".join(repr(x) for x in a))
+        return self
+
+    def limit(self, n):
+        self.notes.append(f"limit:{n}")
+        return self
+
+    def with_for_update(self):
+        self.notes.append("for_update")
+        return self
+
+    def values(self, **kw):
+        self.set_values.update(kw)
+        return self
+
+    def describe(self):
+        cols = ",".join(p.text if isinstance(p, _Node) else getattr(p, "name", str(p)) for p in self.parts)
+        return f"{self.kind}[{cols}] " + " ".join(self.notes)
+
+
+class _Result:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def first(self):
+        return self.rows[0] if self.rows else None
+
+    def one_or_none(self):
+        return self.rows[0] if self.rows else None
+
+    def all(self):
+        return list(self.rows)
+
+
+class FakeSession:
+    def __init__(self, results=None):
+        self.results = list(results or [])
+        self.statements, self.stmt_objects, self.commits = [], [], 0
+
+    async def execute(self, stmt):
+        self.statements.append(stmt.describe())
+        self.stmt_objects.append(stmt)
+        return _Result(self.results.pop(0) if (self.results and stmt.kind == "select") else [])
+
+    async def commit(self):
+        self.commits += 1
+
+
+@contextlib.contextmanager
+def fake_db(session):
+    """Shadow sqlalchemy + the two open_webui model modules Effects imports from."""
+    saved = {}
+    mods = {"open_webui": None, "open_webui.internal": None, "open_webui.internal.db": None,
+            "open_webui.models": None, "open_webui.models.chats": None,
+            "open_webui.models.chat_messages": None, "sqlalchemy": None}
+    for name in mods:
+        saved[name] = sys.modules.get(name)
+        sys.modules[name] = types.ModuleType(name)
+
+    def select(*cols):
+        return _Stmt("select", cols)
+
+    def update(entity):
+        return _Stmt("update", [entity])
+    sys.modules["sqlalchemy"].select = select
+    sys.modules["sqlalchemy"].update = update
+
+    @contextlib.asynccontextmanager
+    async def get_async_db_context(db=None):
+        yield session
+
+    sys.modules["open_webui.internal.db"].get_async_db_context = get_async_db_context
+    sys.modules["open_webui.models.chats"].Chat = _Table("chat")
+    sys.modules["open_webui.models.chats"].Chats = types.SimpleNamespace(
+        get_chat_by_id=lambda cid: None)  # a blob read here would be a bug, and this makes it loud
+    sys.modules["open_webui.models.chat_messages"].ChatMessage = _Table("chat_message")
+    try:
+        yield
+    finally:
+        for name, old in saved.items():
+            if old is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old
+
+
+def db_effects():
+    return T.OpenWebUIEffects(types.SimpleNamespace(app=types.SimpleNamespace(state=types.SimpleNamespace(redis=None))))
+
+
+async def scenario_effects_meta_only_reads():
+    fx = db_effects()
+    session = FakeSession([[("c1", "u1", {"subagent_runs": {"sub-0001": {"chat": "c1"}}})]])
+    with fake_db(session):
+        one = await fx.chat_meta("c1")
+        check("effects chat_meta: one chat, id/user_id/meta only",
+              one == ("u1", {"subagent_runs": {"sub-0001": {"chat": "c1"}}})
+              and session.statements == ["select[chat.id,chat.user_id,chat.meta] where:chat.id == 'c1'"],
+              session.statements)
+
+        session.results = [[(f"c{i}", "u1", {}) for i in range(1200)]]
+        many = await fx.chat_metas([f"c{i}" for i in range(1200)] + ["c0"])   # deduped
+        checks = [s for s in session.statements[1:]]
+        check("effects chat_metas: one statement per 500 ids, still no blob column",
+              len(checks) == 3 and len(many) == 1200
+              and all(s.startswith("select[chat.id,chat.user_id,chat.meta] where:chat.id.in_(") for s in checks),
+              (len(checks), checks[0]))
+
+        # The DB hands rows newest-first (order_by created_at desc), as the production query does.
+        session.results = [[("earlier", [{"type": "message", "content": [{"type": "output_text", "text": "newest"}]}],
+                             None, "assistant", 2),
+                            ("<result>the answer</result>", None, None, "assistant", 1)]]
+        texts = await fx.recent_assistant_texts("c1", 12)
+        stmt = session.statements[-1]
+        check("effects recent_assistant_texts: side table, role filter, desc + limit",
+              stmt.startswith("select[chat_message.content,chat_message.output,chat_message.error,"
+                              "chat_message.role,chat_message.created_at] ")
+              and "chat_message.chat_id == 'c1'" in stmt and "chat_message.role.in_(['assistant'])" in stmt
+              and "order_by:chat_message.created_at.desc()" in stmt and "limit:12" in stmt, stmt)
+        check("effects recent_assistant_texts: rows come back OLDEST first, visible text only",
+              texts == ["<result>the answer</result>", "newest"], texts)
+        session.results = [[("c1", "u1", {"subagent_run": {"status": "running"}})]]
+        rows = await fx.running_child_chats()
+        check("effects running_child_chats: id/user_id/meta rows, no ChatModel of the blob",
+              session.statements[-1].startswith("select[chat.id,chat.user_id,chat.meta] ")
+              and "for_update" not in session.statements[-1]
+              and len(rows) == 1 and rows[0].id == "c1" and rows[0].user_id == "u1"
+              and rows[0].meta["subagent_run"]["status"] == "running",
+              (session.statements[-1], rows))
+
+async def scenario_effects_meta_only_write():
+    session = FakeSession([[({"subagent_runs": {}},)]])
+    fx = db_effects()
+    with fake_db(session):
+        wrote = await fx.update_chat_meta("c1", lambda m: m.update({"subagent_runs": {"a": "b"}}))
+        select_stmt, update_stmt = session.statements[0], session.statements[1]
+        check("effects update_chat_meta: locks the row, reads meta only",
+              wrote is True and select_stmt == "select[chat.meta] where:chat.id == 'c1' for_update", select_stmt)
+        stmt = session.stmt_objects[-1]
+        check("effects update_chat_meta: writes ONLY the meta column, once committed",
+              update_stmt == "update[chat] where:chat.id == 'c1'"
+              and list(stmt.set_values) == ["meta"] and stmt.set_values["meta"] == {"subagent_runs": {"a": "b"}}
+              and session.commits == 1, (update_stmt, stmt.set_values, session.commits))
+        check("effects update_chat_meta: no statement in the write path names the chat blob",
+              all("chat.chat" not in s and "ChatModel" not in s for s in session.statements), session.statements)
+
+        session2 = FakeSession([[]])   # chat does not exist
+        with fake_db(session2):
+            check("effects update_chat_meta: missing chat returns False without writing",
+                  (await fx.update_chat_meta("nope", lambda m: m.update({"x": 1}))) is False
+                  and session2.commits == 0 and len(session2.statements) == 1)
+
+
+async def scenario_no_blob_reads_on_meta_paths():
+    """The runtime's own reads/writes must not touch a single chat blob."""
+    rt, fx = fresh(answer("<result>x</result>"))
+    rec, _ = await spawn(rt, fx)
+    await settle(rt, fx)
+    for chat in fx.chats.values():
+        chat.lock_blob = True
+    before = (fx.get_chat_calls, fx.child_messages_calls, fx.chat_meta_calls, fx.chat_metas_calls)
+
+    rt.runs.clear()
+    meta_at, metas_at = fx.chat_meta_calls, fx.chat_metas_calls
+    runs = await rt.load_parent_runs("parent", "u1", fx)
+    check("meta-only reads: one parent query is ONE parent meta read plus ONE batched child read",
+          (fx.chat_meta_calls - meta_at, fx.chat_metas_calls - metas_at) == (1, 1) and len(runs) >= 1,
+          (fx.chat_meta_calls - meta_at, fx.chat_metas_calls - metas_at, len(runs)))
+
+    lineage, mine = await rt.lineage_of(rec.child_chat_id, fx)
+    await rt.index(rec, fx)
+    await rt.save(rec, fx)
+    await rt.spawn(fx, agent_name="researcher", task="again", context="", model="", user={"id": "u1"},
+                   parent_chat_id="parent", parent_message_id="a0", snapshot={"model_id": "base"})
+    check("meta-only reads: lineage, index, save and one extra spawn read no blob at all",
+          (fx.get_chat_calls, fx.child_messages_calls) == before[:2] and lineage == ["researcher"],
+          (before, fx.get_chat_calls, fx.child_messages_calls, lineage))
+
+
+async def scenario_legacy_index_entries_still_work():
+    """Production chats hold `run_id -> child_chat_id` strings; they must still load."""
+    rt, fx = fresh(answer("<result>x</result>"))
+    rec, _ = await spawn(rt, fx)
+    await settle(rt, fx)
+    index = fx.chats["parent"].meta["subagent_runs"]
+    fx.chats["legacy-child"] = Chat("legacy-child", "u1",
+                                    meta={"internal": True, "type": "subagent",
+                                          "subagent_run": dict(rec.to_json(), run_id="sub-aaaa",
+                                                               child_chat_id="legacy-child",
+                                                               status="done")},
+                                    chat={"history": {"currentId": None, "messages": {}}})
+    index["sub-aaaa"] = "legacy-child"          # the OLD string form
+    rt.runs.clear()
+    runs = await rt.load_parent_runs("parent", "u1", fx)
+    check("legacy index entry (plain string) still rehydrates its run",
+          any(r.run_id == "sub-aaaa" for r in runs), [r.run_id for r in runs])
+    await rt.index(rec, fx)
+    index = fx.chats["parent"].meta["subagent_runs"]
+    check("a rewrite keeps the legacy entry it did not touch",
+          index.get("sub-aaaa") == "legacy-child" and isinstance(index.get(rec.run_id), dict), index)
+
+
+async def scenario_index_status_and_pruning():
+    rt, fx = fresh(answer("<result>done</result>"))
+    rec, _ = await spawn(rt, fx)
+    await settle(rt, fx)
+    await rt.tick()
+    entry = fx.chats["parent"].meta["subagent_runs"].get(rec.run_id)
+    check("index: a finished run is briefed as done in the parent index, with no answer text",
+          entry is not None and entry["status"] == "done" and entry["finished_at"] == rec.finished_at
+          and "done" not in json.dumps(entry).replace('"status": "done"', "")
+          and "<result>" not in json.dumps(entry), entry)
+
+    started = asyncio.Event()
+
+    async def slow(rec2, model, msgs):
+        started.set()
+        await asyncio.sleep(10)
+        return {"text": "never"}
+    rt2, fx2 = fresh(slow)
+    rec2, _ = await spawn(rt2, fx2)
+    await asyncio.sleep(0.05)
+    await rt2.cancel(rec2, fx2)
+    entry2 = fx2.chats["parent"].meta["subagent_runs"].get(rec2.run_id)
+    check("index: a cancelled run is recorded as cancelled in the parent index",
+          entry2 is not None and entry2["status"] == "cancelled", entry2)
+
+    rt3, fx3 = fresh(answer("<result>x</result>"))
+    rec3, _ = await spawn(rt3, fx3)
+    await settle(rt3, fx3)
+    await rt3.tick()                      # prunes the briefed run
+    await asyncio.sleep(0.05)
+    check("index: a briefed, pruned run's entry is dropped from the parent index",
+          rec3.run_id not in fx3.chats["parent"].meta["subagent_runs"],
+          fx3.chats["parent"].meta["subagent_runs"])
+
+    fx3.chats["parent"].meta["subagent_runs"] = {f"sub-{i:04x}": f"child-{i}" for i in range(260)}
+    await rt3.index(rec3, fx3)
+    kept = fx3.chats["parent"].meta["subagent_runs"]
+    check("index: every write bounds the parent index to the newest entries",
+          len(kept) == T.INDEX_ENTRY_MAX and rec3.run_id in kept and "sub-0000" not in kept, len(kept))
+
+
+async def scenario_cheap_transcript_reads():
+    rt, fx = fresh(answer("<result>the answer</result>"))
+    rec, _ = await spawn(rt, fx)
+    await settle(rt, fx)
+    check("finish: the answer came from the side table, with no full chat read",
+          rec.result and "the answer" in rec.result and fx.side_table_reads >= 1
+          and fx.child_messages_calls == 0, (fx.side_table_reads, fx.child_messages_calls))
+    tail = await rt._transcript_tail(rec, fx)
+    check("health-check excerpt: the transcript tail comes from the side table too",
+          fx.child_messages_calls == 0 and len(tail) >= 1, (tail, fx.child_messages_calls))
+
+    # A fork / older chat: the side table knows nothing, so the old path must still work.
+    rt2, fx2 = fresh(answer("<result>from the blob</result>"))
+    rec2, _ = await spawn(rt2, fx2)
+
+    async def side_table_knows_nothing(chat_id, limit):
+        return []
+    fx2.recent_assistant_texts = side_table_knows_nothing     # a fork / an older chat
+    await settle(rt2, fx2)
+    check("finish: falls back to the full chat when the side table has nothing",
+          rec2.result and "from the blob" in rec2.result and fx2.child_messages_calls >= 1,
+          (rec2.result, fx2.child_messages_calls))
+
+
+async def scenario_agent_cache():
+    reads = {"n": 0}
+    models = [agent_model("researcher")]
+
+    class Model:
+        def __init__(self, mid):
+            self.id, self.base_model_id, self.is_active = mid, "base", True
+            self.meta = {"subagent": {"enabled": True, "callable_by": []}, "toolIds": []}
+            self.params = {"system": RESULT_PROMPT.format(name=mid)}
+
+        def __getattr__(self, item):
+            raise AttributeError(item)
+
+    async def get_all_models():
+        reads["n"] += 1
+        return [Model(m["id"]) for m in models]
+
+    saved = sys.modules.get("open_webui.models.models")
+    for name in ["open_webui", "open_webui.models", "open_webui.models.models"]:
+        sys.modules.setdefault(name, types.ModuleType(name))
+    sys.modules["open_webui.models.models"].Models = types.SimpleNamespace(get_all_models=get_all_models)
+    cache = T.agent_cache_state()
+    cache["agents"], cache["at"] = None, 0.0
+    try:
+        fx = db_effects()
+        first = await fx.load_agents()
+        again = await fx.load_agents()
+        check("agents: every caller after the first is served from the cache",
+              reads["n"] == 1 and [a.model_id for a in first] == [a.model_id for a in again] == ["subagent-researcher"],
+              (reads["n"], first, again))
+
+        async def stampede():
+            cache["agents"], cache["at"] = None, 0.0
+            reads["n"] = 0
+            gate = asyncio.Event()
+            real = get_all_models
+
+            async def slow():
+                await gate.wait()
+                return await real()
+            sys.modules["open_webui.models.models"].Models = types.SimpleNamespace(get_all_models=slow)
+            tasks = [asyncio.ensure_future(fx.load_agents()) for _ in range(5)]
+            await asyncio.sleep(0.05)
+            gate.set()
+            await asyncio.gather(*tasks)
+            return reads["n"]
+        check("agents: concurrent cold reads refresh once (single flight)", await stampede() == 1, reads["n"])
+
+        sys.modules["open_webui.models.models"].Models = types.SimpleNamespace(get_all_models=get_all_models)
+        models.append(agent_model("worker"))
+        cached = await fx.load_agents()
+        forced = await fx.load_agents(force=True)
+        check("agents: a miss forces exactly one re-read so a new agent resolves",
+              T.find_agent(cached, "worker") is None and T.find_agent(forced, "worker") is not None
+              and reads["n"] == 2, (reads["n"], [a.model_id for a in forced]))
+    finally:
+        cache["agents"], cache["at"] = None, 0.0
+        if saved is None:
+            sys.modules.pop("open_webui.models.models", None)
+        else:
+            sys.modules["open_webui.models.models"] = saved
+
+
+async def scenario_wake_single_flight():
+    rt, fx = fresh(answer("<result>x</result>"))
+    in_flight = asyncio.Event()
+    released = asyncio.Event()
+    original = fx.wake_parent
+
+    async def slow_wake(owner, parent, snapshot):
+        in_flight.set()
+        await released.wait()
+        await original(owner, parent, snapshot)
+
+    fx.wake_parent = slow_wake
+    rec, _ = await spawn(rt, fx)
+    await in_flight.wait()
+    second = asyncio.ensure_future(rt._wake("u1", "parent", fx))   # a second briefing for the same parent
+    await asyncio.sleep(0.05)
+    check("wake: a wake already in flight is not started twice, only flagged",
+          "parent" in rt.wake_again and second.done(), (rt.wake_again, second.done()))
+    await rt._wake("u1", "parent", fx)
+    await rt._wake("u1", "parent", fx)
+    await asyncio.sleep(0.05)
+    check("wake: repeated wakes for one parent keep exactly ONE task",
+          list(rt.wake_tasks) == ["parent"], list(rt.wake_tasks))
+    released.set()
+    for _ in range(40):
+        await asyncio.sleep(0.02)
+        if not rt.wake_tasks:
+            break
+    check("wake: the flag is consumed by exactly ONE follow-up round, then the bookkeeping empties",
+          fx.wakes == ["parent", "parent"] and not rt.wake_tasks and not rt.wake_again,
+          (fx.wakes, list(rt.wake_tasks), rt.wake_again))
+
+
+async def scenario_wake_timeout_keeps_one_task_and_no_stray_exception():
+    """A wake longer than WAKE_HANDOFF_SECONDS must stay registered, not be abandoned."""
+    rt, fx = fresh(answer("<result>x</result>"))
+    hold = asyncio.Event()
+
+    async def long_wake(owner, parent, snapshot):
+        fx.wakes.append(parent)
+        await hold.wait()
+
+    fx.wake_parent = long_wake
+    rec, _ = await spawn(rt, fx)
+    started = time.monotonic()
+    for _ in range(200):
+        if rt.wake_tasks:
+            break
+        await asyncio.sleep(0.01)
+    check("wake: a busy parent leaves one registered wake and returns quickly",
+          list(rt.wake_tasks) == ["parent"] and time.monotonic() - started < T.WAKE_HANDOFF_SECONDS + 1.0,
+          list(rt.wake_tasks))
+    hold.set()
+    await asyncio.sleep(0.05)
+    check("wake: when it finishes the handle is dropped and its outcome consumed",
+          not rt.wake_tasks, list(rt.wake_tasks))
+
+
+async def scenario_sweep_not_awaited_inline():
+    rt, fx = fresh(answer("<result>x</result>"))
+    T.shared_registry().runtime = rt
+    tools = T.Tools()
+    started, gate = asyncio.Event(), asyncio.Event()
+    original = rt.startup_sweep
+
+    async def slow_sweep(fx_):
+        started.set()
+        await gate.wait()
+        await original(fx_)
+
+    rt.startup_sweep = slow_sweep
+    orig = T.OpenWebUIEffects
+    T.OpenWebUIEffects = lambda request: fx
+    try:
+        loop = asyncio.get_event_loop()
+        t0 = loop.time()
+        await tools._rt_for(object())          # the user's request path
+        waited = loop.time() - t0              # no await inside: it either returned or it did not
+        await asyncio.sleep(0.02)              # let the scheduled sweep actually start
+        check("sweep: the tool call schedules the sweep instead of awaiting it",
+              waited < 0.05 and started.is_set() and not gate.is_set(),
+              (waited, started.is_set(), gate.is_set()))
+        check("sweep: the scheduled task is retained on the Runtime",
+              rt.sweep_task is not None and not rt.sweep_task.done(), rt.sweep_task)
+        t0 = loop.time()
+        await tools._rt_for(object())          # second call must not start a second sweep
+        await asyncio.sleep(0.02)
+        check("sweep: once per process, and the request path never blocks on it",
+              loop.time() - t0 < 0.1, rt.sweep_task)
+        gate.set()
+        await asyncio.sleep(0.05)
+        check("sweep: the retained task runs the sweep to completion off the request path",
+              rt.swept and (rt.sweep_task is None or rt.sweep_task.done()), (rt.swept, rt.sweep_task))
+    finally:
+        gate.set()
+        if rt.sweep_task:
+            await asyncio.gather(rt.sweep_task, return_exceptions=True)
+        T.OpenWebUIEffects = orig
+
+
+async def scenario_viewer_one_request_per_tick():
+    """The panel script is pure string work, so it is checked here rather than in the browser."""
+    js = T._VIEWER_JS
+    fetches = re.findall(r"fetch\(([^)]*)\)", js)
+    check("viewer: the ONLY fetch is the parent chat, once per tick",
+          fetches == ["'/api/v1/chats/'+encodeURIComponent(data.parent"], fetches)
+    check("viewer: no child-chat fetch is left (the 7 MB per run per tick problem)",
+          js.count("/api/v1/") == 1 and "Chats/" not in js and "/messages" not in js,
+          js.count("/api/v1/"))
+    check("viewer: status comes from the parent's meta.subagent_runs, sessions stay clickable",
+          "subagent_runs" in js and "entryChat" in js and "'/c/'" in js)
+    check("viewer: one request in flight, pauses when hidden, clamps the interval, backs off on errors",
+          "if(busy) return true" in js and "document.hidden" in js and "visibilitychange" in js
+          and "Math.max(3, data.refresh" in js and "gap = Math.min(60000" in js)
+    node = shutil.which("node")
+    if node:
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
+            fh.write(js)
+            path = fh.name
+        proc = subprocess.run([node, "--check", path], capture_output=True, text=True)
+        check("viewer: the panel script is syntactically valid JavaScript (node --check)",
+              proc.returncode == 0, proc.stderr.strip()[:400])
+    else:
+        print("(node not installed: viewer JS syntax check skipped)")
+    check("viewer: the panel refresh valve default is 8 s", T.Limits().panel_refresh_seconds == 8)
+
+
+
 async def main():
     for s in [scenario_basic, scenario_fanout, scenario_nudge_and_continue, scenario_nudge_ignored_salvage, scenario_fallback,
               scenario_terminal_inheritance, scenario_terminal_default_threaded, scenario_terminal_healthcheck_inherits,
@@ -1169,7 +1768,13 @@ async def main():
               scenario_health_check_spawn_raises, scenario_hung_health_check, scenario_other_worker_alive,
               scenario_fallback_carries_prompt, scenario_run_id_collision, scenario_message_wakes_waiter, scenario_prune,
               scenario_wake_give_up_then_recover, scenario_interrupt_vs_finish, scenario_interrupt_during_spawn,
-              scenario_cancelled_is_prunable]:
+              scenario_cancelled_is_prunable,
+              scenario_effects_meta_only_reads, scenario_effects_meta_only_write,
+              scenario_no_blob_reads_on_meta_paths, scenario_legacy_index_entries_still_work,
+              scenario_index_status_and_pruning, scenario_cheap_transcript_reads,
+              scenario_agent_cache, scenario_wake_single_flight,
+              scenario_wake_timeout_keeps_one_task_and_no_stray_exception,
+              scenario_sweep_not_awaited_inline, scenario_viewer_one_request_per_tick]:
         print(f"--- {s.__name__}")
         try:
             await asyncio.wait_for(s(), 20)

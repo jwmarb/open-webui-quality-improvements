@@ -63,7 +63,8 @@ Notice that the parent never blocks: the wait is the parent's turn ending, exact
   of the sidebar and other users get a 401.
 - 📋 **Inline run panel:** shown when an agent is spawned and on `subagent_tasks view`. With *iframe Sandbox Allow
   Same Origin* enabled it updates live and opens sessions in place. Without it, it shows a labelled snapshot and opens
-  sessions in a new tab.
+  sessions in a new tab. Live mode costs **one request per tick for the parent chat**, whatever the fan-out: statuses
+  come from the parent's own `meta.subagent_runs`, not from a fetch per run.
 - 🎛️ **Steering:** `subagent_tasks` supports `status`, `result`, `list`, `message` (queued without aborting),
   `interrupt` (stop and replace the instructions, same session), `cancel`, and `view`.
 - 📣 **Mid-run reports:** an agent can call `subagent_report` to send an interim finding or a question without
@@ -132,16 +133,37 @@ re-run the installer. Any other workspace model becomes an agent when you give i
 Subagent runs inherit the parent chat's selected terminal at spawn time (the subagent gets its own session on that terminal server, not the parent's live shell). When the parent has no terminal — or its terminal is disabled, removed, or inaccessible to the run's owner — the configured `default_terminal` is used instead.
 | Valve | Default | Description |
 | --- | --- | --- |
-| `max_concurrent` | 20 | Running agents per server process (-1 = unlimited) |
+| `max_concurrent` | 6 | Running agents per server process (-1 = unlimited). Budget it against the database pool, not CPU: Open WebUI runs one worker with `DATABASE_POOL_SIZE` (5) + overflow (10) and a 30 s checkout timeout, and every run does bursty DB work that shares it |
 | `max_iterations` | 30 | Tool-call iterations within one agent turn |
 | `max_turns` | 12 | Turns per run (messages, nudge, continuations, interrupts) |
 | `max_output` | 30000 | Characters copied into briefings; the session keeps everything |
 | `stall_seconds` | 600 | Idle time before a health check |
 | `liveness_seconds` | 60 | Liveness tick (stalls, orphans, retrying failed briefings) |
 | `interrupt_timeout_seconds` | 30 | How long `interrupt` waits for the agent to go idle |
+| `panel_refresh_seconds` | 8 | Live panel refresh. One request per tick, for the parent chat only; the browser clamps it to at least 3 s and backs off to 60 s on HTTP errors |
 | `health_checks` / `show_panel` | on | Toggle diagnosis and the inline panel |
 | `default_terminal` | (empty) | `terminal_server` connection id (Admin Panel → Terminals) attached to subagent runs when the parent chat's terminal is absent or unusable; must be enabled, exposed for chat, and accessible to the run's owner — ids that do not resolve are skipped silently (no HTTP 503) |
 
+## Why it stays responsive ⚡
+
+Open WebUI stores a whole chat as one JSON document, and reading it costs that document's size: on a production DB
+(1.18 GB of chat JSON, biggest child 7.6 MB) a full read cost **429 ms of synchronous CPU on the one event loop**.
+Four background agents cost almost nothing by themselves (8-10% CPU, 7 ms local latency) — what froze the server was
+**read amplification**: panel polls, briefings, saves and the restart sweep each loading whole chats. So:
+
+- 🧭 **Nothing on a hot path loads a chat blob.** The panel query, the lineage walk and the restart sweep select
+  `id, user_id, meta` (51 runs of one parent: 51 full reads 146 ms → one batched read 15 ms). A save reads and writes
+  the `meta` column only, under a row lock (243 ms → 8 ms on a 7 MB chat).
+- 📝 **Answers and health-check excerpts come from the `chat_message` side table**, limited to the last few assistant
+  rows. The full-chat read stays only as a fallback for chats the side table does not know.
+- 📡 **The panel asks once per tick, for the parent chat.** A 4-panel tab used to fetch four multi-MB children every
+  3 s; a browser-side 4-way fan-out of child reads that took 23.6 s per request now takes 2.6 s.
+- 🗂️ **The parent index is bounded.** `meta.subagent_runs` keeps the newest 200 entries of ~200 bytes each (status,
+  agent, times, one clipped line — never the answer), and a run's entry is dropped once its parent has been briefed.
+- 🧠 **The agent roster is read once per 30 s** instead of `Models.get_all_models()` (179 ms) per tool call, and
+  re-read immediately when an id misses, so a just-installed agent still resolves.
+- 🧯 **The restart sweep is scheduled, not awaited**, so the first `subagent` call after a deploy doesn't pay for a
+  scan of every internal chat — and **one wake runs per parent chat**, because Open WebUI's own idle poll is unbounded.
 ## Testing 🧪
 
 ```sh

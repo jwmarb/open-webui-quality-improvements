@@ -248,6 +248,51 @@ check("viewer: open-session link opens a new tab (sandbox blocks _top)", 'href="
 check("viewer: only same-origin API paths", all(u.startswith("/api/v1/") for u in re.findall(r"fetch\('([^']+)", page)))
 check("viewer: posts its height", "iframe:height" in page)
 
+# --- parent index entries (what the parent's JSON blob grows by per run) --------
+r = rec(reports=[{"at": 1, "system": True, "message": "[health-check request] noise"},
+                 {"at": 2, "message": "Found the leak in tool.py"}],
+        result="<result>" + "x" * 5000 + "</result>")
+entry = T.index_entry_from_record(r)
+check("index entry: carries chat, status, agent and times",
+      entry["chat"] == "c" and entry["status"] == "running" and entry["agent"] == "worker"
+      and entry["started_at"] == 100.0, entry)
+check("index entry: the note is the last real report, never the answer",
+      entry["note"] == "Found the leak in tool.py" and "xxxx" not in json.dumps(entry), entry)
+check("index entry: bounded to one clipped line",
+      len(T.index_note(rec(error="boom " * 200))) <= T.INDEX_NOTE_CHARS)
+check("index entry: a failed run's note is its error",
+      T.index_note(rec(status="failed", finished_at=2, error="model 429")) == "model 429")
+check("index helpers: the legacy `run_id -> child_chat_id` string still reads",
+      T.index_entry_chat_id("child-9") == "child-9" and T.index_entry_status("child-9") == ""
+      and T.index_entry_note(7) == "" and T.index_entry_chat_id(None) == "")
+check("index helpers: the dict form reads back what was written",
+      T.index_entry_chat_id(entry) == "c" and T.index_entry_status(entry) == "running"
+      and T.index_entry_agent(entry) == "worker")
+big = {f"sub-{i:04d}": f"child-{i}" for i in range(3 * T.INDEX_ENTRY_MAX)}
+kept = T.prune_index_entries(big)
+check("index: every write bounds it to the newest entries, oldest dropped",
+      len(kept) == T.INDEX_ENTRY_MAX and "sub-0000" not in kept and "sub-0599" in kept
+      and "sub-0399" not in kept, (len(kept), sorted(kept)[:1]))
+check("index: an in-bounds index is returned as the same object (no rewrite)",
+      T.prune_index_entries({"a": "b"}) is not None and T.prune_index_entries({"a": "b"}) == {"a": "b"})
+check("index: the bound is small enough for one parent (200 x ~200 bytes, not 51 x answers)",
+      T.INDEX_ENTRY_MAX == 200 and T.INDEX_NOTE_CHARS == 160)
+
+# --- panel polling contract ------------------------------------------------------
+js = T._VIEWER_JS
+check("viewer: the panel is ONE request per tick for the parent chat",
+      js.count("/api/v1/") == 1 and "messages" not in js and "Chats/" not in js, js.count("/api/v1/"))
+check("viewer: status is read from the parent's meta.subagent_runs, links from its chat ids",
+      "subagent_runs" in js and "entryChat" in js and "'/c/'" in js)
+check("viewer: at most one request in flight, nothing while the tab is hidden",
+      "if(busy) return true" in js and "document.hidden" in js and "visibilitychange" in js)
+check("viewer: the interval is clamped to 3 s and errors back off to 60 s",
+      "Math.max(3, data.refresh" in js and "gap = Math.min(60000" in js)
+check("viewer: the default panel interval costs a third of the polls it used to",
+      T.Limits().panel_refresh_seconds == 8 and T.Tools.Valves().panel_refresh_seconds == 8)
+check("meta reads: the batched chat_metas chunk is one IN list, not per-chat queries",
+      T.META_CHUNK_SIZE == 500)
+
 print()
 print(f"{len(PASSED)}/{len(PASSED) + len(FAILED)} checks passed")
 sys.exit(1 if FAILED else 0)

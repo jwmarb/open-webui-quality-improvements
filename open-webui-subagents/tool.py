@@ -55,6 +55,18 @@ WAKE_HANDOFF_SECONDS = 5
 HEALTHCHECK_EXCERPT_CHARS = 12_000
 REVIVAL_WINDOW_SECONDS = 6 * 60
 
+# --- read/write budgets (see README "Performance notes") ---------------------
+# Chats.get_chat_by_id loads the whole `chat` JSON and Pydantic-validates it: 429 ms
+# of synchronous CPU on the single event loop for a 7 MB child chat, versus 13.9 ms
+# for the same 51 runs read as meta only. Every read below therefore names its columns.
+AGENT_CACHE_TTL_SECONDS = 30.0   # agent definitions are re-read at most this often
+META_CHUNK_SIZE = 500            # Chat.id.in_(chunk) per statement
+INDEX_ENTRY_MAX = 200            # parent meta.subagent_runs entries kept
+INDEX_NOTE_CHARS = 160           # one clipped status line per index entry (never the answer)
+HEALTHCHECK_TRANSCRIPT_LIMIT = 40    # side-table messages for a health-check brief
+WAKE_ROUNDS = 3                  # follow-up wakes after one that was busy (see _wake)
+
+
 TERMINAL = ("done", "failed", "cancelled")
 LEGAL_TRANSITIONS = {
     "running": {"done", "failed", "cancelled"},
@@ -404,6 +416,63 @@ def transition(rec: RunRecord, to: str, now: float, *, cause: Optional[str] = No
     return True
 
 
+# --- parent index entries ------------------------------------------------------
+# meta.subagent_runs on the parent chat used to be `run_id -> child_chat_id`. It is
+# now `run_id -> small status snapshot` so the panel can read terminal states from the
+# ONE parent chat it already fetches. Production chats still hold the string form, so
+# every reader must accept both — hence these helpers rather than dict access.
+
+def index_entry_chat_id(entry) -> str:
+    """Child chat id of a meta.subagent_runs entry, old string form or new dict form."""
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict):
+        return str(entry.get("chat") or "")
+    return ""
+
+
+def index_entry_status(entry) -> str:
+    """Status recorded in an index entry; "" when unknown (the old string form)."""
+    return str(entry.get("status") or "") if isinstance(entry, dict) else ""
+
+
+def index_entry_note(entry) -> str:
+    return str(entry.get("note") or "") if isinstance(entry, dict) else ""
+
+
+def index_entry_agent(entry) -> str:
+    return str(entry.get("agent") or "") if isinstance(entry, dict) else ""
+
+
+def index_note(rec: RunRecord) -> str:
+    """One clipped line for the panel: the last non-system report, else the error.
+
+    Deliberately NOT the run's result: the answer reaches the parent through the
+    briefing, and copying it into the parent's JSON blob is what made a 51-run parent
+    grow into another multi-MB document.
+    """
+    text = ""
+    for report in reversed(rec.reports or []):
+        candidate = "" if report.get("system") else str(report.get("message") or "").strip()
+        if candidate:
+            text = candidate
+            break
+    return " ".join((text or str(rec.error or "")).split())[:INDEX_NOTE_CHARS]
+
+
+def index_entry_from_record(rec: RunRecord) -> dict:
+    return {"chat": rec.child_chat_id, "status": rec.status, "agent": rec.agent,
+            "started_at": rec.started_at, "finished_at": rec.finished_at, "note": index_note(rec)}
+
+
+def prune_index_entries(index: dict, keep: int = INDEX_ENTRY_MAX) -> dict:
+    """Bound the parent index to the newest `keep` entries. Insertion order is spawn
+    order (updating an existing key keeps its position), so the tail is the newest."""
+    if not isinstance(index, dict) or len(index) <= keep:
+        return index
+    return dict(list(index.items())[len(index) - keep:])
+
+
 # --- rendering --------------------------------------------------------------
 
 def clip(text: str, limit: int) -> str:
@@ -655,9 +724,18 @@ _VIEWER_JS = r"""
 (function(){
   var data = JSON.parse(document.getElementById('sa-data').textContent);
   var root = document.getElementById('sa-rows');
-  var live = false;
+  var live = false, busy = false, poll = null, clock = null;
+  // ONE request per tick, and it is always the PARENT chat. Child chats are multi-MB
+  // JSON documents (measured: a 7.6 MB child costs 429 ms to serve, and a 4-panel tab
+  // refreshed every 3 s took the whole server: /api/version p95 305 ms -> 553 ms), so
+  // status comes from chat.meta.subagent_runs and a child chat is never fetched here.
+  var base = Math.max(3, data.refresh || 3) * 1000;   // clamped: never poll faster than every 3 s
+  var gap = base;
   function el(tag, cls, text){var e=document.createElement(tag); if(cls) e.className=cls; if(text!=null) e.textContent=text; return e;}
   function fmt(s){s=Math.max(0,Math.floor(s)); if(s<60) return s+'s'; var m=Math.floor(s/60); s=s%60; if(m<60) return m+'m'+(s<10?'0':'')+s+'s'; var h=Math.floor(m/60); m=m%60; return h+'h'+(m<10?'0':'')+m+'m';}
+  function entryChat(e){ return typeof e === 'string' ? e : String((e && e.chat) || ''); }   // old entries are plain strings
+  function hasStatus(e){ return !!(e && typeof e === 'object' && e.status); }
+  function runningRows(){ return data.runs.filter(function(r){return r.status==='running';}); }
   function render(){
     root.textContent='';
     data.runs.forEach(function(r){
@@ -665,17 +743,18 @@ _VIEWER_JS = r"""
       top.appendChild(el('span','id',r.run_id)); top.appendChild(el('span','agent',r.agent));
       top.appendChild(el('span','pill '+r.status,r.status));
       var end = r.finished_at || (Date.now()/1000);
-      top.appendChild(el('span','el',fmt(end - r.started_at)));
+      r._clock = el('span','el',fmt(end - r.started_at));
+      top.appendChild(r._clock);
       if(r.salvaged) top.appendChild(el('span','salv','salvaged: '+r.salvaged));
       var a=el('a','open','Open session ↗'); a.href='/c/'+encodeURIComponent(r.child); a.target='_blank'; a.rel='noopener';
       a.addEventListener('click',function(ev){ if(openInApp(a.getAttribute('href'))) ev.preventDefault(); });
       top.appendChild(a); row.appendChild(top);
-      row.appendChild(el('div','task',r.task));
+      if(r.task) row.appendChild(el('div','task',r.task));
       if(r.report) row.appendChild(el('div','rep',r.report));
       if(r.preview) row.appendChild(el('div','pre',r.preview));
       root.appendChild(row);
     });
-    var running = data.runs.filter(function(r){return r.status==='running';}).length;
+    var running = runningRows().length;
     var note = live ? '' : (running ? ' · as of '+new Date(data.at*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})+' (not live)' : '');
     document.getElementById('sa-count').textContent = data.runs.length+' run'+(data.runs.length===1?'':'s')+(running? ' · '+running+' running':'')+note;
     var hint = document.getElementById('sa-hint');
@@ -694,41 +773,75 @@ _VIEWER_JS = r"""
   function height(){ try{ parent.postMessage({type:'iframe:height', height: Math.ceil(document.body.getBoundingClientRect().height)+4}, '*'); }catch(e){} }
   function token(){ try{ return window.parent.localStorage.getItem('token'); }catch(e){ return null; } }
   function theme(){ try{ var t=window.parent.localStorage.getItem('theme'); if(t==='dark'||t==='oled-dark'||t==='her') document.documentElement.dataset.theme='dark'; else if(t==='light') document.documentElement.dataset.theme='light'; }catch(e){} }
+  // Fold the parent's index entries into the rows. Rows that are already terminal are kept
+  // exactly as shown (their text came from the server); an id with no entry falls back to
+  // the embedded snapshot, so a pruned or legacy entry still renders.
+  function merge(chat){
+    var idx = ((chat.meta||{}).subagent_runs)||{};
+    var known = {}; data.runs.forEach(function(r){known[r.run_id]=r;});
+    var ids = Object.keys(known);
+    if (!data.scope) Object.keys(idx).forEach(function(id){ if(ids.indexOf(id)<0) ids.push(id); });
+    var next = [];
+    ids.forEach(function(id){
+      var e = idx[id]; var old = known[id];
+      if(!e){ next.push(old); return; }
+      if(!old && !hasStatus(e)) return;   // legacy entry for a run this panel never showed: nothing to draw
+      var status = (e && e.status) || (old ? old.status : '?');
+      if(old && old.status!=='running' && status===old.status){ next.push(old); return; }   // terminal: cached
+      next.push({run_id:id, agent:(e&&e.agent)||(old&&old.agent)||'?', status:status,
+        child: entryChat(e) || ((old&&old.child)||''),
+        started_at:(e&&e.started_at)||(old&&old.started_at)||0,
+        finished_at:(e&&e.finished_at!=null)?e.finished_at:((old&&old.finished_at)||null),
+        report:(e&&e.note)||(old&&old.report)||'',
+        preview:(old&&old.preview)||'', salvaged:(old&&old.salvaged)||'', task:(old&&old.task)||''});
+    });
+    if(next.length) data.runs = next;
+  }
+  function backoff(){ gap = Math.min(60000, (gap||base)*2); }   // HTTP trouble: halve the polling rate, capped at 60 s
+  function startClock(){
+    if(clock || !runningRows().length) return;
+    clock = setInterval(function(){   // the elapsed timer is local: it never costs a request
+      if(document.hidden) return;
+      data.runs.forEach(function(r){ if(r._clock && r.status==='running') r._clock.textContent = fmt((Date.now()/1000) - r.started_at); });
+    }, 1000);
+  }
+  function stopClock(){ if(clock){ clearInterval(clock); clock = null; } }
+  function schedule(){ if(poll===null && runningRows().length) poll = setTimeout(tick, gap); }
   async function refresh(){
     var tok = token(); if(!tok) return 'stop';   // opaque frame: snapshot only
-    live = true;
-    var h = {headers:{Authorization:'Bearer '+tok}};
-    var res = await fetch('/api/v1/chats/'+encodeURIComponent(data.parent), h);
+    if(busy) return true;                        // at most ONE in-flight request: drop this tick
+    busy = true; live = true;
+    var res;
+    try{
+      res = await fetch('/api/v1/chats/'+encodeURIComponent(data.parent), {headers:{Authorization:'Bearer '+tok}});
+    }catch(e){ backoff(); return true; }
+    finally{ busy = false; }
     if(res.status===401||res.status===403||res.status===404) return 'stop';
-    if(!res.ok) return true;
-    var parentChat = await res.json(); var idx = ((parentChat.meta||{}).subagent_runs)||{};
-    var known = {}; data.runs.forEach(function(r){known[r.run_id]=r;});
-    var ids = data.scope ? data.scope : Object.keys(idx);
-    var next = [];
-    for (var i=0;i<ids.length;i++){
-      var id = ids[i]; var child = idx[id] || (known[id]&&known[id].child); if(!child) continue;
-      if(known[id] && known[id].status!=='running' && known[id].fetched){ next.push(known[id]); continue; }  // terminal: cached
-      try{
-        var c = await fetch('/api/v1/chats/'+encodeURIComponent(child), h); if(!c.ok){ if(known[id]) next.push(known[id]); continue; }
-        var cj = await c.json(); var run = ((cj.meta||{}).subagent_run)||{};
-        var rep = (run.reports||[]); var res2 = run.result||'';
-        var m = res2.indexOf('<result>'), n = m>=0 ? res2.indexOf('</result>', m) : -1;
-        if(m>=0 && n>=0) res2 = res2.slice(m+8, n).trim();
-        next.push({run_id:id, agent:run.agent||'?', status:run.status||'?', child:child, started_at:run.started_at||0,
-          finished_at:run.finished_at||null, report: rep.length? String(rep[rep.length-1].message||'').slice(0,600):'',
-          preview: String(res2).slice(0,600), salvaged: run.salvaged_from||'', task: String(run.task||'').slice(0,200), fetched: true});
-      }catch(e){ if(known[id]) next.push(known[id]); }
-    }
-    if(next.length) { data.runs = next; render(); }
-    return next.some(function(r){return r.status==='running';});
+    if(!res.ok){ backoff(); return true; }
+    var chat;
+    try{ chat = await res.json(); }catch(e){ backoff(); return true; }
+    gap = base;
+    merge(chat);
+    return runningRows().length > 0;
   }
-  live = !!token(); theme(); render();
-  var timer = setInterval(async function(){
+  async function tick(){
+    poll = null;
+    if(document.hidden){ schedule(); return; }   // a background tab asks the server nothing
     var again = true; try{ again = await refresh(); }catch(e){}
+    if(again==='stop'){ stopClock(); return; }
     render();
-    if(again==='stop' || !data.runs.some(function(r){return r.status==='running';})) clearInterval(timer);
-  }, Math.max(1000, data.refresh*1000));
+    if(!runningRows().length){ stopClock(); return; }   // nothing left to watch: stop polling
+    startClock(); schedule();
+  }
+  live = !!token(); theme(); render(); startClock();
+  document.addEventListener('visibilitychange', function(){
+    if(document.hidden) return;
+    gap = base;                                  // back to the normal pace the moment the tab is seen
+    if(poll!==null){ clearTimeout(poll); poll = null; }
+    tick();
+  });
   window.addEventListener('resize', height);
+  schedule();
 })();
 """
 
@@ -772,7 +885,17 @@ class OpenWebUIEffects:
     def redis(self):
         return self.request.app.state.redis
 
-    async def load_agents(self) -> list[AgentDefinition]:
+    async def load_agents(self, *, force: bool = False) -> list[AgentDefinition]:
+        """Agent definitions, cached process-wide for AGENT_CACHE_TTL_SECONDS.
+
+        Models.get_all_models() costs ~179 ms for 289 rows and this ran on every
+        spawn, every _finish and every interrupt. `force=True` is for the caller that
+        looked an agent up and missed: one re-read before declaring it unknown, so a
+        freshly installed or renamed agent still works immediately.
+        """
+        return await cached_agents(self._fetch_agents, force=force)
+
+    async def _fetch_agents(self) -> list[AgentDefinition]:
         from open_webui.models.models import Models
         out = []
         for m in await Models.get_all_models():
@@ -787,30 +910,89 @@ class OpenWebUIEffects:
         return out
 
     async def running_child_chats(self) -> list:
-        """Every internal subagent chat whose persisted run says `running` (one query; used after a restart)."""
+        """Every internal subagent chat whose persisted run says `running` (one query; used after a restart).
+
+        id/user_id/meta only, and no ChatModel: selecting the ORM entity loaded every
+        blob in the result set and Pydantic-validated each one, and this runs while a
+        user is waiting on their first tool call.
+        """
         from open_webui.internal.db import get_async_db_context
-        from open_webui.models.chats import Chat, ChatModel
+        from open_webui.models.chats import Chat
         from sqlalchemy import select
-        async with get_async_db_context() as session:
-            rows = await session.execute(select(Chat).where(
+        async with get_async_db_context(None) as session:
+            rows = (await session.execute(select(Chat.id, Chat.user_id, Chat.meta).where(
                 Chat.meta["internal"].as_boolean().is_(True),
                 Chat.meta["type"].as_string() == "subagent",
-                Chat.meta["subagent_run"]["status"].as_string() == "running"))
-            return [ChatModel.model_validate(c) for c in rows.scalars().all()]
-
+                Chat.meta["subagent_run"]["status"].as_string() == "running"))).all()
+        # Lightweight rows: startup_sweep reads .id / .user_id / .meta and nothing else.
+        return [types.SimpleNamespace(id=r[0], user_id=r[1], meta=r[2] if isinstance(r[2], dict) else {})
+                for r in rows]
     async def get_chat(self, chat_id: str):
+        """FULL chat (blob included). Only for chat history — see chat_meta() for everything else."""
         from open_webui.models.chats import Chats
         return await Chats.get_chat_by_id(chat_id)
 
+    # --- meta-only reads -----------------------------------------------------
+    # Host precedent for reading chat.meta without its blob: models/chats.py
+    # update_chat_tags_by_id (:1022), get_chat_metas_by_chat_ids (:1835),
+    # get_owner_ids_by_chat_ids (:1849). Chats.get_chat_metas_by_chat_ids is *not*
+    # usable here: it drops archived chats and returns no owner id, and every caller
+    # below compares owners.
+
+    async def chat_meta(self, chat_id: str) -> Optional[tuple[str, dict]]:
+        """(owner_user_id, meta) for one chat, or None when it does not exist."""
+        from open_webui.internal.db import get_async_db_context
+        from open_webui.models.chats import Chat
+        from sqlalchemy import select
+        async with get_async_db_context(None) as session:
+            row = (await session.execute(
+                select(Chat.id, Chat.user_id, Chat.meta).where(Chat.id == chat_id))).first()
+        if row is None:
+            return None
+        return row[1], row[2] if isinstance(row[2], dict) else {}
+
+    async def chat_metas(self, chat_ids: list[str]) -> dict[str, tuple[str, dict]]:
+        """(owner_user_id, meta) per chat: one column-restricted SELECT per chunk of 500.
+
+        51 runs of one parent cost 13.9 ms this way, against 51 x full-chat reads.
+        """
+        from open_webui.internal.db import get_async_db_context
+        from open_webui.models.chats import Chat
+        from sqlalchemy import select
+        ids = [i for i in dict.fromkeys(chat_ids) if i]
+        out: dict[str, tuple[str, dict]] = {}
+        for start in range(0, len(ids), META_CHUNK_SIZE):
+            chunk = ids[start:start + META_CHUNK_SIZE]
+            async with get_async_db_context(None) as session:
+                rows = (await session.execute(select(Chat.id, Chat.user_id, Chat.meta)
+                                              .where(Chat.id.in_(chunk)))).all()
+            for chat_id, owner, meta in rows:
+                out[chat_id] = (owner, meta if isinstance(meta, dict) else {})
+        return out
+
     async def update_chat_meta(self, chat_id: str, mutate: Callable[[dict], None]) -> bool:
-        from open_webui.models.chats import Chats
-        async with Chats._chat_transaction(chat_id) as (_, chat):
-            if chat is None:
+        """Read-modify-write of the `meta` column only, under a row lock. Returns False if absent.
+
+        Deliberately NOT Chats._chat_transaction: that SELECTs the whole row, and on a
+        7 MB chat the FOR UPDATE read alone measured 243.6 ms against 7.7 ms for a
+        meta-only one. The meta column is plain `json`, so a concurrent writer that
+        loses the lock would silently drop a key without `FOR UPDATE` here; the chat
+        blob is never read or written, which is the whole point.
+        """
+        from open_webui.internal.db import get_async_db_context
+        from open_webui.models.chats import Chat
+        from sqlalchemy import select, update
+        async with get_async_db_context(None) as session:
+            current = (await session.execute(
+                select(Chat.meta).where(Chat.id == chat_id).with_for_update())).one_or_none()
+            if current is None:
                 return False
-            meta = copy.deepcopy(chat.meta or {})  # new object: SQLAlchemy only writes reassigned JSON
-            mutate(meta)
-            chat.meta = meta
+            new_meta = dict(current[0] or {})  # shallow copy: only a reassignment is written
+            mutate(new_meta)
+            await session.execute(update(Chat).where(Chat.id == chat_id).values(meta=new_meta))
+            await session.commit()
         return True
+
 
     async def create_child_chat(self, rec: RunRecord, prompt: str, model_id: str) -> tuple[str, str]:
         from open_webui.models.chats import ChatForm, Chats
@@ -836,12 +1018,15 @@ class OpenWebUIEffects:
         from open_webui.models.chats import Chats
         from open_webui.models.chat_messages import ChatMessages
         from open_webui.utils.misc import get_message_list
-        um, am = _uuid(), _uuid()
+        from sqlalchemy.orm.attributes import flag_modified  # in-place blob mutation needs the flag (models/chats.py:704)
+
         now = int(time.time())
         async with Chats._chat_transaction(child_chat_id) as (_, chat):
             if chat is None:
                 raise RuntimeError("subagent chat no longer exists")
-            data = copy.deepcopy(chat.chat or {})
+            # This append genuinely needs the history, so the blob is loaded anyway — but it is
+            # mutated in place and flagged instead of deep-copied (a 7 MB copy per turn).
+            data = chat.chat or {}
             hist = data.setdefault("history", {})
             msgs = hist.setdefault("messages", {})
             leaf = hist.get("currentId")
@@ -854,6 +1039,7 @@ class OpenWebUIEffects:
             msgs[um], msgs[am] = user_msg, asst_msg
             hist["currentId"] = am
             chat.chat = data
+            flag_modified(chat, "chat")  # in-place mutation of a JSON column: as in models/chats.py (:704)
             chat.updated_at = now
             history_list = get_message_list(msgs, um)
         user_id = chat.user_id
@@ -957,6 +1143,43 @@ class OpenWebUIEffects:
         hist = (chat.chat or {}).get("history") or {}
         return get_message_list(hist.get("messages") or {}, hist.get("currentId")) or []
 
+    # --- cheap transcript reads ------------------------------------------------
+    # Open WebUI 0.12.5 dual-writes every message to the `chat_message` side table
+    # (models/chat_messages.py:ChatMessage; index chat_message_chat_role_done_idx on
+    # (chat_id, role, done), models/chat_messages.py:~4R4l). Reading the last few
+    # assistant messages there is milliseconds; reading them out of the chat blob is a
+    # full-blob load (371 ms via Chats.get_messages_map_by_chat_id on a 7 MB chat).
+
+    async def recent_messages(self, chat_id: str, limit: int, roles: tuple[str, ...]) -> list[dict]:
+        """The last `limit` messages of one role set, from the side table, oldest first.
+
+        Rows are shaped like the entries of a chat history `messages` dict, so
+        visible_text_of() and transcript_excerpt() work on them unchanged. [] when the
+        side table knows nothing about this chat (forks, imported or pre-side-table
+        chats) — callers then fall back to child_messages().
+        """
+        from open_webui.internal.db import get_async_db_context
+        from open_webui.models.chat_messages import ChatMessage
+        from sqlalchemy import select
+        async with get_async_db_context(None) as session:
+            rows = (await session.execute(
+                select(ChatMessage.content, ChatMessage.output, ChatMessage.error, ChatMessage.role,
+                       ChatMessage.created_at)
+                .where(ChatMessage.chat_id == chat_id, ChatMessage.role.in_(roles))
+                .order_by(ChatMessage.created_at.desc()).limit(max(1, int(limit))))).all()
+        return [{"role": role, "content": content, "output": output, "error": error}
+                for content, output, error, role, _created_at in reversed(rows)]
+
+    async def recent_assistant_texts(self, chat_id: str, limit: int) -> list[str]:
+        """Visible text of the last `limit` assistant messages, OLDEST first — the order
+        extract_run_result() expects (it reads the last element as the final answer)."""
+        return [visible_text_of(m) for m in await self.recent_messages(chat_id, limit, ("assistant",))]
+
+    async def recent_transcript(self, chat_id: str, limit: int) -> list[dict]:
+        """The tail of a transcript as message dicts, for transcript_excerpt()."""
+        return await self.recent_messages(chat_id, limit, ("user", "assistant"))
+
+
     async def start_task(self, child_chat_id: str, coro: Awaitable) -> asyncio.Task:
         from open_webui.tasks import create_task
         _, task = await create_task(self.redis, coro, id=child_chat_id)
@@ -976,6 +1199,8 @@ class OpenWebUIEffects:
         from open_webui.models.chats import Chats
         from open_webui.models.chat_messages import ChatMessages
         from open_webui.utils.misc import get_message_list
+        from sqlalchemy.orm.attributes import flag_modified
+
         mid = _uuid()
         meta = {"internal": True, "type": "subagent", "source": TOOL_ID}
         if len(run_ids) == 1:
@@ -992,7 +1217,7 @@ class OpenWebUIEffects:
         async with Chats._chat_transaction(parent_chat_id) as (_, parent):
             if parent is None or parent.user_id != rec_owner:
                 return False
-            data = copy.deepcopy(parent.chat or {})
+            data = parent.chat or {}  # mutated in place + flagged below: never copy a multi-MB blob to edit one key
             hist = data.setdefault("history", {})
             msgs = hist.setdefault("messages", {})
             leaf = hist.get("currentId")
@@ -1008,6 +1233,7 @@ class OpenWebUIEffects:
             if pid in msgs:
                 msgs[pid].setdefault("childrenIds", []).append(mid)
             parent.chat = data
+            flag_modified(parent, "chat")  # as in models/chats.py (:704)
             parent.updated_at = int(time.time())
         await ChatMessages.upsert_message(message_id=mid, chat_id=parent_chat_id, user_id=rec_owner, data=msg)
         if busy:
@@ -1046,20 +1272,55 @@ def take_finish_reason(chat_id: str, message_id: str) -> Optional[str]:
     return entry[0] if entry else None
 
 
+# --- agent-definition cache ------------------------------------------------───
+# Agent definitions come from Models.get_all_models(), which measured 179 ms for 289
+# rows. They are read on every spawn, every _finish (for the answer contract) and every
+# interrupt, so they live in the shared registry (tool.py + filter.py, one server
+# process, see shared_registry()) and outside this module's identity: Open WebUI re-execs
+# this file whenever the tool is saved, and a per-module cache would be thrown away.
+
+def agent_cache_state() -> dict:
+    reg = shared_registry()
+    if not hasattr(reg, "agent_cache"):
+        # The lock is created inside cached_agents(), on a running loop.
+        reg.agent_cache = {"at": 0.0, "agents": None, "lock": None}
+    return reg.agent_cache
+
+
+async def cached_agents(fetch: Callable[[], Awaitable[list[AgentDefinition]]], *, force: bool = False) -> list[AgentDefinition]:
+    """Cached agent definitions. `force` re-reads once (after a lookup miss) so a
+    freshly installed or renamed agent still resolves inside the TTL window."""
+    cache = agent_cache_state()
+    fresh = (not force and cache["agents"] is not None
+             and time.monotonic() - cache["at"] < AGENT_CACHE_TTL_SECONDS)
+    if fresh:
+        return cache["agents"]
+    if cache["lock"] is None:
+        cache["lock"] = asyncio.Lock()
+    async with cache["lock"]:  # single-flight: concurrent spawns do not stampede the model table
+        now = time.monotonic()
+        if not force and cache["agents"] is not None and now - cache["at"] < AGENT_CACHE_TTL_SECONDS:
+            return cache["agents"]  # another waiter already refreshed it
+        agents = await fetch()
+        cache["agents"] = agents
+        cache["at"] = now
+        return agents
+
+
 # ---------------------------------------------------------------------------
 # 4. Runtime
 # ---------------------------------------------------------------------------
 
 @dataclass
 class Limits:
-    max_concurrent: int = 20
+    max_concurrent: int = 6
     max_iterations: int = 30
     max_turns: int = 12
     max_output: int = 30_000
     liveness_seconds: int = 60
     stall_seconds: int = 600
     interrupt_timeout_seconds: int = 30
-    panel_refresh_seconds: int = 3
+    panel_refresh_seconds: int = 8
     health_checks: bool = True
     default_terminal: str = ""  # configured terminal_server connection id, used when the parent's terminal is absent or unusable
 
@@ -1088,6 +1349,11 @@ class Runtime:
         self.wake_failures: dict[str, int] = {}
         self.pending_wakes: dict[str, tuple[str, float, Any]] = {}  # parent -> (owner, due, effects)
         self.launching: set[str] = set()   # spawned, task not yet registered: never an orphan
+        self.wake_tasks: dict[str, asyncio.Task] = {}   # parent -> the ONE in-flight wake (see _wake)
+        self.wake_again: set[str] = set()               # parent -> a briefing landed during that wake
+        self.sweep_task: Optional[asyncio.Task] = None  # retained so the GC cannot take the sweep mid-flight
+        self.index_dropped: set[str] = set()            # runs already removed from their parent index (see prune)
+
 
     def lock(self, key: str) -> asyncio.Lock:
         return self.locks.setdefault(key, asyncio.Lock())
@@ -1105,26 +1371,58 @@ class Runtime:
             log.exception("subagents: saving run %s failed (in-memory record still drives it)", rec.run_id)
 
     async def index(self, rec: RunRecord, fx) -> None:
+        """Write/update this run's entry in its parent's meta.subagent_runs.
+
+        The entry is a small status snapshot, not just the child chat id, because the
+        panel reads the parent chat and nothing else. It is re-written on every status
+        change so terminal states are visible without a child read, and it never
+        carries the run's answer (that arrives in the briefing).
+        """
         def mutate(meta: dict) -> None:
             idx = meta.get("subagent_runs") if isinstance(meta.get("subagent_runs"), dict) else {}
-            idx[rec.run_id] = rec.child_chat_id
-            meta["subagent_runs"] = idx
+            idx[rec.run_id] = index_entry_from_record(rec)
+            meta["subagent_runs"] = prune_index_entries(idx)
         await fx.update_chat_meta(rec.parent_chat_id, mutate)
 
+    async def drop_index_entries(self, parent_chat_id: str, run_ids: list[str], fx) -> None:
+        """Remove briefed-and-pruned runs from the parent index (see prune())."""
+        ids = {str(r) for r in run_ids}
+
+        def mutate(meta: dict) -> None:
+            idx = meta.get("subagent_runs") if isinstance(meta.get("subagent_runs"), dict) else {}
+            kept = {k: v for k, v in idx.items() if k not in ids}
+            if len(kept) != len(idx):
+                meta["subagent_runs"] = kept
+        try:
+            await fx.update_chat_meta(parent_chat_id, mutate)
+        except Exception:
+            log.exception("subagents: pruning the parent index of %s failed", parent_chat_id)
+
+
     async def load_parent_runs(self, parent_chat_id: str, user_id: str, fx) -> list[RunRecord]:
-        """Runs indexed by this parent chat. Rehydrates from child chats (after a restart)."""
-        chat = await fx.get_chat(parent_chat_id)
-        if chat is None or chat.user_id != user_id:
+        """Runs indexed by this parent chat. Rehydrates from child chats (after a restart).
+
+        Reads the parent's meta and ONE batched meta read for all of its children:
+        the per-child Chats.get_chat_by_id this replaces cost a full 7 MB blob read
+        each, and a chat with 51 indexed runs paid 51 of them per panel, list or wake.
+        """
+        parent = await fx.chat_meta(parent_chat_id)
+        if parent is None or parent[0] != user_id:
             return []
-        idx = (chat.meta or {}).get("subagent_runs") or {}
+        idx = parent[1].get("subagent_runs") or {}
+        idx = idx if isinstance(idx, dict) else {}
+        missing = {run_id: index_entry_chat_id(entry) for run_id, entry in idx.items()
+                   if run_id not in self.runs}
+        child_metas = await fx.chat_metas([c for c in missing.values() if c])
         out = []
-        for run_id, child_id in idx.items() if isinstance(idx, dict) else []:
+        for run_id, entry in idx.items():
             rec = self.runs.get(run_id)
             if rec is None:
-                child = await fx.get_chat(child_id)
-                if child is None or child.user_id != user_id:
+                child_id = index_entry_chat_id(entry)
+                owner, meta = child_metas.get(child_id, (None, {}))
+                if not owner or owner != user_id:
                     continue
-                rec = RunRecord.from_json((child.meta or {}).get("subagent_run") or {})
+                rec = RunRecord.from_json(meta.get("subagent_run") or {})
                 if rec is None or rec.parent_chat_id != parent_chat_id:
                     continue
                 self.runs[rec.run_id] = rec
@@ -1138,13 +1436,13 @@ class Runtime:
             return [], None
         mine = next((r for r in self.runs.values() if r.child_chat_id == chat_id), None)
         if mine is None:
-            chat = await fx.get_chat(chat_id)
-            meta = (chat.meta or {}) if chat else {}
+            found = await fx.chat_meta(chat_id)  # meta only: this runs on every tool call
+            meta = found[1] if found else {}
             if meta.get("internal") is True and meta.get("type") == "subagent":
                 mine = RunRecord.from_json(meta.get("subagent_run") or {})
                 # A fork or an import copies meta verbatim. Only the chat a run was created in, owned by the
                 # run's owner, *is* that run.
-                if mine is not None and (mine.child_chat_id != chat_id or mine.owner_user_id != chat.user_id):
+                if mine is not None and (mine.child_chat_id != chat_id or mine.owner_user_id != found[0]):
                     mine = None
         if mine is None:
             return [], None
@@ -1165,6 +1463,11 @@ class Runtime:
         lineage, caller_run = await self.lineage_of(parent_chat_id, fx)
         agent = find_agent(agents, agent_name)
         if agent is None:
+            # The roster above may be up to AGENT_CACHE_TTL_SECONDS old: re-read once before
+            # telling the model the agent does not exist, so a just-installed agent works now.
+            agents = await fx.load_agents(force=True)
+            agent = find_agent(agents, agent_name)
+        if agent is None:
             names = ", ".join(a.name for a in spawnable_agents(agents, lineage)) or "(none — run install.py)"
             return None, f'Unknown agent "{agent_name}". Available agents: {names}.'
         if agent.name == HEALTHCHECK_AGENT and system_origin is None:
@@ -1179,8 +1482,9 @@ class Runtime:
             return None, f"subagent capacity reached ({running} running). Wait for a briefing, or cancel one."
         now = self.clock()
         try:
-            parent_chat = await fx.get_chat(parent_chat_id)
-            indexed = set(((parent_chat.meta or {}).get("subagent_runs") or {}) if parent_chat else {})
+            found = await fx.chat_meta(parent_chat_id)
+            index = (found[1].get("subagent_runs") or {}) if found else {}
+            indexed = set(index) if isinstance(index, dict) else set()
         except Exception:
             indexed = set()
         rec = RunRecord(
@@ -1308,10 +1612,39 @@ class Runtime:
             rec.reports.append({"at": self.clock(), "message": f"[fallback] {model_id} failed ({outcome['error']}); retrying on {rec.fallback_chain[rec.model_index]}", "system": True})
             await fx.retarget_turn(rec.child_chat_id, am, rec.fallback_chain[rec.model_index])
 
+    async def _assistant_texts(self, rec: RunRecord, fx) -> list[str]:
+        """Visible assistant texts of a child, OLDEST first (see extract_run_result).
+
+        The `chat_message` side table holds them without touching the chat blob; the
+        full read stays as the fallback for chats the side table does not know.
+        """
+        try:
+            texts = await fx.recent_assistant_texts(rec.child_chat_id, self.limits.max_turns + 4)
+        except Exception:
+            log.exception("subagents: side-table read for %s failed; reading the chat", rec.run_id)
+            texts = []
+        if texts:
+            return texts
+        return [visible_text_of(m) for m in await fx.child_messages(rec.child_chat_id)
+                if m.get("role") == "assistant"]
+
+    async def _transcript_tail(self, rec: RunRecord, fx) -> list[dict]:
+        """The end of a child transcript for a health-check brief, side table first."""
+        try:
+            rows = await fx.recent_transcript(rec.child_chat_id, HEALTHCHECK_TRANSCRIPT_LIMIT)
+        except Exception:
+            log.exception("subagents: side-table transcript read for %s failed; reading the chat",
+                          rec.run_id)
+            rows = []
+        if rows:
+            return rows
+        return await fx.child_messages(rec.child_chat_id)
+
+
     async def _finish(self, rec: RunRecord, fx, status: str, *, cause: Optional[str] = None, last_truncated: bool) -> None:
-        msgs = await fx.child_messages(rec.child_chat_id)
-        agent_prompt = await self._agent_prompt(rec, fx)
-        texts = [visible_text_of(m) for m in msgs if m.get("role") == "assistant"]
+        texts = await self._assistant_texts(rec, fx)
+        agent_prompt = await self._agent_prompt(rec, fx)   # cached agent definitions, resolved by model_id
+
         reports = [r["message"] for r in rec.reports if not r.get("system")]
         result = extract_run_result(texts, reports, agent_prompt, last_truncated)
         rec.answered, rec.result, rec.salvaged_from = result.answered, result.text or None, result.salvaged_from
@@ -1323,6 +1656,11 @@ class Runtime:
 
     async def _after_terminal(self, rec: RunRecord, fx, status: str) -> None:
         await self.save(rec, fx)
+        try:
+            await self.index(rec, fx)  # the panel reads terminal states from the parent chat
+        except Exception:
+            log.exception("subagents: could not record the terminal state of %s in its parent", rec.run_id)
+
         if (not rec.answered and status in ("done", "failed") and self.limits.health_checks
                 and rec.agent != HEALTHCHECK_AGENT and not rec.health_check_of):
             try:
@@ -1351,7 +1689,7 @@ class Runtime:
             return True
         self.hc_in_flight.add(target.run_id)
         try:
-            excerpt = transcript_excerpt(await fx.child_messages(target.child_chat_id))
+            excerpt = transcript_excerpt(await self._transcript_tail(target, fx))
             user = {"id": target.owner_user_id}
             hc, err = await self.spawn(fx, agent_name=HEALTHCHECK_AGENT, task=build_healthcheck_task(target, trigger, excerpt),
                                        context="", model="", user=user, parent_chat_id=target.parent_chat_id,
@@ -1452,26 +1790,61 @@ class Runtime:
     async def _wake(self, owner: str, parent_chat_id: str, fx) -> None:
         """Wake the parent once the briefing is durable. A failed wake retries the *wake* only — never a
         re-post (that duplicated briefings every tick) — and gives up after MAX_WAKE_ATTEMPTS; the pending
-        message stays in the chat and Open WebUI drains it after the user's next turn."""
-        snapshot = self.snapshots.get(parent_chat_id) or {"model_id": ""}
+        message stays in the chat and Open WebUI drains it after the user's next turn.
+
+        Exactly ONE wake task per parent chat. fx.wake_parent() contains Open WebUI's
+        unbounded idle poll (utils/subagents.py:83 `while await has_active_tasks(...):
+        await asyncio.sleep(0.25)`) followed by a whole parent turn, so neither the flush
+        lock nor the tick may block on it — and the `wait_for(shield(...))` this replaces
+        abandoned one such poller per briefing, forever. A briefing that lands while a
+        wake is still in flight sets wake_again and is followed by one more round (bounded
+        by WAKE_ROUNDS); the message itself is already durable, and the host re-checks for
+        pending messages under its own lock, so a skipped round only delays it.
+        """
+        if parent_chat_id in self.wake_tasks:
+            self.wake_again.add(parent_chat_id)
+            return
+        task = self._start_wake(owner, parent_chat_id, fx, round_=1)
         try:
-            # Bounded: Open WebUI's wake polls until the parent is idle, then runs a whole parent turn. Neither the
-            # flush lock nor the tick may wait for that; on timeout the wake keeps running in its own task.
-            await asyncio.wait_for(asyncio.shield(asyncio.ensure_future(fx.wake_parent(owner, parent_chat_id, snapshot))),
-                                   timeout=WAKE_HANDOFF_SECONDS)
-            self.wake_failures.pop(parent_chat_id, None)
-        except asyncio.TimeoutError:
-            return  # still waking (the parent turn is running); nothing failed
+            # Hand off, don't join: asyncio.wait() — unlike wait_for() — never cancels, so a
+            # busy parent leaves one running wake registered for this chat and no more.
+            await asyncio.wait({task}, timeout=WAKE_HANDOFF_SECONDS)
         except Exception:
+            log.exception("subagents: wake handoff for chat %s failed", parent_chat_id)
+
+    def _start_wake(self, owner: str, parent_chat_id: str, fx, round_: int) -> asyncio.Task:
+        """Register the single in-flight wake for this parent before anything can await."""
+        snapshot = self.snapshots.get(parent_chat_id) or {"model_id": ""}
+        task = asyncio.ensure_future(fx.wake_parent(owner, parent_chat_id, snapshot))
+        self.wake_tasks[parent_chat_id] = task
+        task.add_done_callback(
+            lambda done, parent=parent_chat_id: self._wake_finished(owner, parent, fx, done, round_))
+        return task
+
+    def _wake_finished(self, owner: str, parent_chat_id: str, fx, task: asyncio.Task, round_: int) -> None:
+        """Runs for every wake task: drop the handle, consume the exception, retry or follow up."""
+        if self.wake_tasks.get(parent_chat_id) is task:
+            self.wake_tasks.pop(parent_chat_id, None)
+        error: Optional[BaseException] = asyncio.CancelledError() if task.cancelled() else task.exception()
+        again = parent_chat_id in self.wake_again
+        self.wake_again.discard(parent_chat_id)
+        if error is None:
+            self.wake_failures.pop(parent_chat_id, None)
+        else:
             n = self.wake_failures.get(parent_chat_id, 0) + 1
             self.wake_failures[parent_chat_id] = n
-            log.warning("subagents: waking chat %s failed (attempt %d/%d)", parent_chat_id, n, MAX_WAKE_ATTEMPTS, exc_info=True)
-            if n < MAX_WAKE_ATTEMPTS:
-                self.ensure_liveness()
-                self.pending_wakes[parent_chat_id] = (owner, self.clock() + self.limits.liveness_seconds, fx)
-            else:
+            log.warning("subagents: waking chat %s failed (attempt %d/%d)", parent_chat_id, n,
+                        MAX_WAKE_ATTEMPTS, exc_info=error)
+            if n >= MAX_WAKE_ATTEMPTS:
                 self.pending_wakes.pop(parent_chat_id, None)
                 self.wake_failures.pop(parent_chat_id, None)  # the next briefing gets its own attempts
+                return
+            self.ensure_liveness()
+            # The retry is driven by the tick, so the briefing is never re-posted here.
+            self.pending_wakes[parent_chat_id] = (owner, self.clock() + self.limits.liveness_seconds, fx)
+            return
+        if again and round_ < WAKE_ROUNDS:
+            self._start_wake(owner, parent_chat_id, fx, round_ + 1)
 
     # --- control actions ---------------------------------------------------
 
@@ -1497,6 +1870,11 @@ class Runtime:
             if not transition(rec, "cancelled", self.clock(), cause="cancelled by caller"):
                 return f"{rec.run_id} is already {rec.status}."
             await self.save(rec, fx)  # persist before the destructive stop
+            try:
+                await self.index(rec, fx)  # a cancelled run shows as cancelled on the panel too
+            except Exception:
+                log.exception("subagents: could not record the cancellation of %s in its parent", rec.run_id)
+
             await fx.stop_child(rec.child_chat_id)
             task = self.tasks.get(rec.run_id)
             if task is not None and not task.done():
@@ -1512,6 +1890,9 @@ class Runtime:
             if rec.status != "running":
                 return f"{rec.run_id} is already {rec.status}; nothing to interrupt."
             agent = find_agent(await fx.load_agents(), rec.model_id)
+            if agent is None:
+                # The cached roster may predate an install or a rename: re-read once.
+                agent = find_agent(await fx.load_agents(force=True), rec.model_id)
             if agent is None:
                 return f"agent {rec.model_id} no longer exists."
             if rec.status != "running":  # it finished while we loaded the agent list
@@ -1543,6 +1924,7 @@ class Runtime:
                 self.launching.discard(rec.run_id)
             await self.save(rec, fx)
             return f"Interrupted {rec.run_id} and sent the new instructions; it keeps its session and will brief you when done."
+
 
     # --- liveness ----------------------------------------------------------
 
@@ -1601,13 +1983,38 @@ class Runtime:
 
     def prune(self) -> None:
         """Drop process-local state for runs that are finished and briefed (the record stays on disk)."""
+        dropped: list[tuple[str, str]] = []
         for run_id, rec in list(self.runs.items()):
             if rec.status in TERMINAL and run_id in self.ledger.briefed_done and \
                     not any(n.run_id == run_id for q in self.ledger.pending.values() for n in q) and \
                     not any(r.status == "running" and r.health_check_of == run_id for r in self.runs.values()):
+                fx = self.effects.get(run_id)
                 for table in (self.tasks, self.effects, self.wakeups, self.locks):
                     table.pop(run_id, None)
                 self.locks.pop(f"run:{run_id}", None)
+                dropped.append((rec.parent_chat_id, run_id, fx))
+        self._schedule_index_prune(dropped)
+
+    def _schedule_index_prune(self, dropped: list) -> None:
+        """After a run was briefed and pruned, drop its parent index entry too: the parent
+        has already been told, and the index is what grows with every delegation. Entries
+        still usable via the run record in this process; the entry is recreated if a later
+        spawn re-indexes the run. Each write is bounded by prune_index_entries."""
+        by_parent: dict[str, tuple[list[str], Any]] = {}
+        for parent_chat_id, run_id, fx in dropped:
+            if not parent_chat_id or run_id in self.index_dropped:
+                continue
+            self.index_dropped.add(run_id)
+            runs, chosen = by_parent.get(parent_chat_id, ([], fx))
+            by_parent[parent_chat_id] = (runs + [run_id], chosen or fx)
+        for parent_chat_id, (run_ids, fx) in by_parent.items():
+            if fx is None:
+                continue  # no request-bound effects here; the next tick retries
+            try:
+                asyncio.ensure_future(self.drop_index_entries(parent_chat_id, run_ids, fx))
+            except RuntimeError:
+                self.index_dropped.difference_update(run_ids)  # no loop (unit tests): the next tick retries
+                return
 
     async def _alive_elsewhere(self, rec: RunRecord, fx) -> bool:
         """Under Redis, Open WebUI's task registry spans server workers: a run another worker drives is not
@@ -1628,6 +2035,7 @@ class Runtime:
         except Exception:
             log.exception("subagents: startup sweep could not list running runs")
             return
+
         orphans = []
         for chat in chats:
             rec = RunRecord.from_json((chat.meta or {}).get("subagent_run") or {})
@@ -1638,6 +2046,31 @@ class Runtime:
             self.runs.setdefault(rec.run_id, rec)
             orphans.append(self.runs[rec.run_id])
         await self.reconcile_orphans(orphans, fx)
+
+    def schedule_startup_sweep(self, fx) -> None:
+        """Start startup_sweep() in the background, once per process.
+
+        A user's first `subagent` call on a freshly started server is not the place to await a
+        scan of every internal chat: that query used to sit inside their tool round-trip. The
+        task is retained on the Runtime so nothing may garbage-collect it mid-flight.
+        """
+        if self.swept or (self.sweep_task is not None and not self.sweep_task.done()):
+            return
+        try:
+            self.sweep_task = asyncio.ensure_future(self.startup_sweep(fx))
+        except RuntimeError:  # no running loop (unit tests call startup_sweep directly)
+            self.sweep_task = None
+            return
+
+        def _done(task: asyncio.Task) -> None:
+            self.sweep_task = None
+            if task.cancelled():
+                return
+            error = task.exception()  # consumed: no "Task exception was never retrieved"
+            if error is not None:
+                log.warning("subagents: startup sweep failed", exc_info=error)
+        self.sweep_task.add_done_callback(_done)
+
 
     async def reconcile_orphans(self, records: list[RunRecord], fx) -> None:
         """Called when a query rehydrates runs from disk: running records with no task here are orphans."""
@@ -1661,7 +2094,8 @@ def _source_version() -> str:
 
 Runtime.VERSION = _source_version()
 _ADOPTED_STATE = ("runs", "tasks", "effects", "snapshots", "ledger", "locks", "flush_tasks", "hc_in_flight", "swept",
-                  "wakeups", "wake_failures", "pending_wakes", "launching")
+                  "wakeups", "wake_failures", "pending_wakes", "launching", "wake_tasks", "wake_again",
+                  "sweep_task", "index_dropped")
 
 
 def _runtime() -> Runtime:
@@ -1713,14 +2147,25 @@ async def _existing_foreign_embeds(fx, chat_id: Optional[str], message_id: Optio
 
 class Tools:
     class Valves(BaseModel):
-        max_concurrent: int = Field(default=20, description="Running subagents allowed per server process (-1 = unlimited).")
+        max_concurrent: int = Field(
+            default=6,
+            description="Running subagents allowed per server process (-1 = unlimited). Budget it against the "
+                        "database pool, not against CPU: Open WebUI runs ONE worker with an async pool of "
+                        "DATABASE_POOL_SIZE (5) + DATABASE_POOL_MAX_OVERFLOW (10) connections and a 30 s "
+                        "checkout timeout, and every run does bursty DB work (spawn writes, per-turn saves, "
+                        "briefing posts, panel polls) that shares it. 6 runs leave the pool's baseline for "
+                        "interactive requests; raise this only with the pool. Measured: 4 background runs cost "
+                        "8-10% CPU and 7 ms local latency, so the freeze is connection and event-loop queuing, "
+                        "not the agents themselves.")
         max_iterations: int = Field(default=30, description="Tool-call iterations allowed within one subagent turn.")
         max_turns: int = Field(default=12, description="Turns per run (inbox messages, nudge, continuations, interrupts all count).")
         max_output: int = Field(default=30_000, description="Characters of a result copied into briefings and tool returns (the session keeps everything).")
         liveness_seconds: int = Field(default=60, description="Seconds between liveness checks (stall + orphan detection, retrying failed notices).")
         stall_seconds: int = Field(default=600, description="A run idle this long without finishing gets a health check.")
         interrupt_timeout_seconds: int = Field(default=30, description="How long `interrupt` waits for the subagent to go idle.")
-        panel_refresh_seconds: int = Field(default=3, description="Live panel refresh interval (needs iframe same-origin).")
+        panel_refresh_seconds: int = Field(default=8, description="Live panel refresh interval (needs iframe same-origin). "
+                           "One request per tick, for the parent chat only; the browser clamps this to at least 3 s "
+                           "and backs off to 60 s on HTTP errors.")
         health_checks: bool = Field(default=True, description="Diagnose stalled or answerless runs with the healthcheck agent.")
         show_panel: bool = Field(default=True, description="Show the inline subagent panel when a run is spawned.")
         default_terminal: str = Field(default="", description="terminal_server connection id (Admin Panel -> Terminals) attached to subagent runs when the parent chat's terminal is absent or unusable. The connection must be enabled, exposed for chat, and accessible to each run's owner, otherwise the id is skipped silently. Subagents get their own session on the terminal server, not the parent's live shell.")
@@ -1731,8 +2176,10 @@ class Tools:
     async def _rt_for(self, request) -> tuple[Runtime, "OpenWebUIEffects"]:
         rt = self._rt()
         fx = OpenWebUIEffects(request)
-        if not rt.swept:
-            await rt.startup_sweep(fx)
+        # The sweep lists every internal chat and reconciles orphans. It must happen after a
+        # restart, but not inside the user's tool call: schedule it once and keep the reference
+        # (rt.swept still makes it once per process, and a reload adopts sweep_task).
+        rt.schedule_startup_sweep(fx)
         return rt, fx
 
     def _rt(self) -> Runtime:
