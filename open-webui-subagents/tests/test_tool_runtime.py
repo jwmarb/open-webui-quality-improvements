@@ -1528,10 +1528,11 @@ async def scenario_index_status_and_pruning():
     rt3, fx3 = fresh(answer("<result>x</result>"))
     rec3, _ = await spawn(rt3, fx3)
     await settle(rt3, fx3)
-    await rt3.tick()                      # prunes the briefed run
+    await rt3.tick()                      # prunes the briefed run from memory
     await asyncio.sleep(0.05)
-    check("index: a briefed, pruned run's entry is dropped from the parent index",
-          rec3.run_id not in fx3.chats["parent"].meta["subagent_runs"],
+    kept_entry = fx3.chats["parent"].meta["subagent_runs"].get(rec3.run_id)
+    check("index: a briefed, pruned run keeps its terminal entry (the panel reads it)",
+          kept_entry is not None and kept_entry["status"] == "done" and rec3.run_id not in rt3.tasks,
           fx3.chats["parent"].meta["subagent_runs"])
 
     fx3.chats["parent"].meta["subagent_runs"] = {f"sub-{i:04x}": f"child-{i}" for i in range(260)}
@@ -1750,6 +1751,34 @@ async def scenario_viewer_one_request_per_tick():
         proc = subprocess.run([node, "--check", path], capture_output=True, text=True)
         check("viewer: the panel script is syntactically valid JavaScript (node --check)",
               proc.returncode == 0, proc.stderr.strip()[:400])
+        # Behaviour, not just syntax: drive the real merge() through what production did on
+        # 0885c05b (four runs, two finish, the parent is briefed, the other two finish).
+        start, end = js.index("  function merge(chat){"), js.index("  function backoff()")
+        harness = (
+            "function hasStatus(e){ return !!(e && typeof e === 'object' && e.status); }\n"
+            "function entryChat(e){ return typeof e === 'string' ? e : String((e && e.chat) || ''); }\n"
+            "var data = {scope:['a','b','c','d'], runs:['a','b','c','d'].map(function(i){return {run_id:i,status:'running',started_at:1};})};\n"
+            + js[start:end] +
+            "function e(st){ return {chat:'x', status:st, agent:'researcher', started_at:1, finished_at: st==='running'?null:2, note:''}; }\n"
+            "var out = {};\n"
+            "function snap(k){ out[k] = data.runs.map(function(r){return r.status;}).join(','); }\n"
+            "merge({meta:{subagent_runs:{a:e('done'),b:e('done'),c:e('running'),d:e('running')}}}); snap('two_done');\n"
+            "merge({meta:{subagent_runs:{a:e('done'),b:e('done'),c:e('done'),d:e('done')}}}); snap('all_done');\n"
+            "data.runs.forEach(function(r){ r.status='running'; });\n"
+            "merge({meta:{subagent_runs:{}}}); snap('entries_gone');\n"
+            "console.log(JSON.stringify(out));\n")
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
+            fh.write(harness)
+            path = fh.name
+        proc = subprocess.run([node, path], capture_output=True, text=True)
+        try:
+            got = json.loads(proc.stdout.strip().splitlines()[-1])
+        except Exception:
+            got = {"error": (proc.stderr or proc.stdout)[:400]}
+        check("viewer: every run turns done as its index entry does",
+              got.get("two_done") == "done,done,running,running" and got.get("all_done") == "done,done,done,done", got)
+        check("viewer: a running row whose entry vanished stops reading 'running'",
+              got.get("entries_gone") == "unknown,unknown,unknown,unknown", got)
     else:
         print("(node not installed: viewer JS syntax check skipped)")
     check("viewer: the panel refresh valve default is 8 s", T.Limits().panel_refresh_seconds == 8)

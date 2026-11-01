@@ -159,7 +159,7 @@ Four background agents cost almost nothing by themselves (8-10% CPU, 7 ms local 
 - 📡 **The panel asks once per tick, for the parent chat.** A 4-panel tab used to fetch four multi-MB children every
   3 s; a browser-side 4-way fan-out of child reads that took 23.6 s per request now takes 2.6 s.
 - 🗂️ **The parent index is bounded.** `meta.subagent_runs` keeps the newest 200 entries of ~200 bytes each (status,
-  agent, times, one clipped line — never the answer), and a run's entry is dropped once its parent has been briefed.
+  agent, times, one clipped line — never the answer). A finished run keeps its entry, because the panel reads its status there.
 - 🧠 **The agent roster is read once per 30 s** instead of `Models.get_all_models()` (179 ms) per tool call, and
   re-read immediately when an id misses, so a just-installed agent still resolves.
 - 🧯 **The restart sweep is scheduled, not awaited**, so the first `subagent` call after a deploy doesn't pay for a

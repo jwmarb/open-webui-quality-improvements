@@ -774,8 +774,9 @@ _VIEWER_JS = r"""
   function token(){ try{ return window.parent.localStorage.getItem('token'); }catch(e){ return null; } }
   function theme(){ try{ var t=window.parent.localStorage.getItem('theme'); if(t==='dark'||t==='oled-dark'||t==='her') document.documentElement.dataset.theme='dark'; else if(t==='light') document.documentElement.dataset.theme='light'; }catch(e){} }
   // Fold the parent's index entries into the rows. Rows that are already terminal are kept
-  // exactly as shown (their text came from the server); an id with no entry falls back to
-  // the embedded snapshot, so a pruned or legacy entry still renders.
+  // exactly as shown (their text came from the server). Every run is indexed from spawn until it
+  // is capped out, so a row still "running" whose entry is gone has ended out of view (capped,
+  // or removed by an older version of this tool): show it as unknown rather than polling forever.
   function merge(chat){
     var idx = ((chat.meta||{}).subagent_runs)||{};
     var known = {}; data.runs.forEach(function(r){known[r.run_id]=r;});
@@ -784,7 +785,10 @@ _VIEWER_JS = r"""
     var next = [];
     ids.forEach(function(id){
       var e = idx[id]; var old = known[id];
-      if(!e){ next.push(old); return; }
+      if(!e){
+        if(old && old.status==='running'){ old.status='unknown'; old.report=old.report||'No live status: open the session to see how it ended.'; }
+        next.push(old); return;
+      }
       if(!old && !hasStatus(e)) return;   // legacy entry for a run this panel never showed: nothing to draw
       var status = (e && e.status) || (old ? old.status : '?');
       if(old && old.status!=='running' && status===old.status){ next.push(old); return; }   // terminal: cached
@@ -1353,7 +1357,6 @@ class Runtime:
         self.wake_tasks: dict[str, asyncio.Task] = {}   # parent -> the ONE in-flight wake (see _wake)
         self.wake_again: set[str] = set()               # parent -> a briefing landed during that wake
         self.sweep_task: Optional[asyncio.Task] = None  # retained so the GC cannot take the sweep mid-flight
-        self.index_dropped: set[str] = set()            # runs already removed from their parent index (see prune)
 
 
     def lock(self, key: str) -> asyncio.Lock:
@@ -1384,21 +1387,6 @@ class Runtime:
             idx[rec.run_id] = index_entry_from_record(rec)
             meta["subagent_runs"] = prune_index_entries(idx)
         await fx.update_chat_meta(rec.parent_chat_id, mutate)
-
-    async def drop_index_entries(self, parent_chat_id: str, run_ids: list[str], fx) -> None:
-        """Remove briefed-and-pruned runs from the parent index (see prune())."""
-        ids = {str(r) for r in run_ids}
-
-        def mutate(meta: dict) -> None:
-            idx = meta.get("subagent_runs") if isinstance(meta.get("subagent_runs"), dict) else {}
-            kept = {k: v for k, v in idx.items() if k not in ids}
-            if len(kept) != len(idx):
-                meta["subagent_runs"] = kept
-        try:
-            await fx.update_chat_meta(parent_chat_id, mutate)
-        except Exception:
-            log.exception("subagents: pruning the parent index of %s failed", parent_chat_id)
-
 
     async def load_parent_runs(self, parent_chat_id: str, user_id: str, fx) -> list[RunRecord]:
         """Runs indexed by this parent chat. Rehydrates from child chats (after a restart).
@@ -1984,38 +1972,16 @@ class Runtime:
 
     def prune(self) -> None:
         """Drop process-local state for runs that are finished and briefed (the record stays on disk)."""
-        dropped: list[tuple[str, str]] = []
         for run_id, rec in list(self.runs.items()):
             if rec.status in TERMINAL and run_id in self.ledger.briefed_done and \
                     not any(n.run_id == run_id for q in self.ledger.pending.values() for n in q) and \
                     not any(r.status == "running" and r.health_check_of == run_id for r in self.runs.values()):
-                fx = self.effects.get(run_id)
                 for table in (self.tasks, self.effects, self.wakeups, self.locks):
                     table.pop(run_id, None)
                 self.locks.pop(f"run:{run_id}", None)
-                dropped.append((rec.parent_chat_id, run_id, fx))
-        self._schedule_index_prune(dropped)
-
-    def _schedule_index_prune(self, dropped: list) -> None:
-        """After a run was briefed and pruned, drop its parent index entry too: the parent
-        has already been told, and the index is what grows with every delegation. Entries
-        still usable via the run record in this process; the entry is recreated if a later
-        spawn re-indexes the run. Each write is bounded by prune_index_entries."""
-        by_parent: dict[str, tuple[list[str], Any]] = {}
-        for parent_chat_id, run_id, fx in dropped:
-            if not parent_chat_id or run_id in self.index_dropped:
-                continue
-            self.index_dropped.add(run_id)
-            runs, chosen = by_parent.get(parent_chat_id, ([], fx))
-            by_parent[parent_chat_id] = (runs + [run_id], chosen or fx)
-        for parent_chat_id, (run_ids, fx) in by_parent.items():
-            if fx is None:
-                continue  # no request-bound effects here; the next tick retries
-            try:
-                asyncio.ensure_future(self.drop_index_entries(parent_chat_id, run_ids, fx))
-            except RuntimeError:
-                self.index_dropped.difference_update(run_ids)  # no loop (unit tests): the next tick retries
-                return
+        # The parent index entry is deliberately kept: the panel reads a run's terminal status
+        # from it, and a poll that lands after the entry is gone keeps showing "running" forever.
+        # Entries are small and prune_index_entries() caps them on every write.
 
     async def _alive_elsewhere(self, rec: RunRecord, fx) -> bool:
         """Under Redis, Open WebUI's task registry spans server workers: a run another worker drives is not
@@ -2096,7 +2062,7 @@ def _source_version() -> str:
 Runtime.VERSION = _source_version()
 _ADOPTED_STATE = ("runs", "tasks", "effects", "snapshots", "ledger", "locks", "flush_tasks", "hc_in_flight", "swept",
                   "wakeups", "wake_failures", "pending_wakes", "launching", "wake_tasks", "wake_again",
-                  "sweep_task", "index_dropped")
+                  "sweep_task")
 
 
 def _runtime() -> Runtime:
