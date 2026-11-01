@@ -1020,6 +1020,7 @@ class OpenWebUIEffects:
         from open_webui.utils.misc import get_message_list
         from sqlalchemy.orm.attributes import flag_modified  # in-place blob mutation needs the flag (models/chats.py:704)
 
+        um, am = _uuid(), _uuid()
         now = int(time.time())
         async with Chats._chat_transaction(child_chat_id) as (_, chat):
             if chat is None:

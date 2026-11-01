@@ -20,6 +20,14 @@ status=0
 run() { echo; echo "=== $*"; "$@" || status=1; }
 
 run "$PYTHON" -m py_compile tool.py filter.py install.py tests/*.py
+# Undefined names compile fine and only fail when the line runs. The offline suites use fake
+# effects, so the real OpenWebUIEffects methods never execute there. pyflakes catches them.
+if "$PYTHON" -m pyflakes --version >/dev/null 2>&1; then
+  no_undefined_names() { ! "$PYTHON" -m pyflakes tool.py filter.py install.py | grep -E "undefined name|referenced before assignment"; }
+  run no_undefined_names
+else
+  echo "note: pyflakes not installed ($PYTHON -m pip install pyflakes); skipped the undefined-name check"
+fi
 for suite in tests/test_tool_logic.py tests/test_tool_runtime.py tests/test_filter.py tests/test_install.py; do
   run "$PYTHON" "$suite"
 done
