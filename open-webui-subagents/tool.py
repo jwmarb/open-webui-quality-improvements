@@ -566,7 +566,8 @@ class RunRegistry:
             if log_label is not None:
                 log.exception("subagents: could not record %s of %s in its parent", log_label, rec.run_id)
             else:
-                log.exception("subagents: saving run %s failed (in-memory record still drives it)", rec.run_id)
+                log.exception("subagents: could not record run %s in its parent index "
+                              "(the child record was written)", rec.run_id)
 
     @classmethod
     def transition_status(cls, rec: RunRecord, to: str, now: float, *, cause: Optional[str] = None) -> bool:
@@ -592,8 +593,10 @@ class RunRegistry:
         halves. Returns False (and changes nothing) for illegal moves. On a legal move it
         persists the child record (always swallowed) and, when ``write_parent`` is set,
         the parent entry (caught and logged with ``log_label``). ``write_parent=False``
-        skips the parent write (the launch-failed path: the launch's own index write is
-        the one that fails it)."""
+        skips the parent entry (the launch-failed path: a launch that failed before
+        ``register`` never wrote one, and re-raising there would mask the launch error).
+        It does NOT repair an entry a later failure left behind — spawn writes the entry
+        before ``start_task``, so a launch that dies after that keeps a stale entry."""
         rec = self.runs.get(run_id)
         if rec is None:
             return False
@@ -607,16 +610,18 @@ class RunRegistry:
         else:
             await self._save(rec, fxe)
         return True
-    def adopt_tables(self, runs, tasks, effects, locks, launching) -> None:
+
+    def adopt_tables(self, runs: dict, tasks: dict, effects: dict, locks: dict,
+                     launching: set) -> None:
         """Bridge the five tables from a pre-registry runtime by reference, so a reload
         that installs this code onto an old Runtime keeps the in-flight runs: the old
         ``_drive`` coroutines keep writing into the same containers the new registry
         now reads through."""
-        self._runs = runs
-        self._tasks = tasks
-        self._effects = effects
-        self._locks = locks
-        self._launching = launching
+        self.runs = runs
+        self.tasks = tasks
+        self.effects = effects
+        self.locks = locks
+        self.launching = launching
 
 
 # --- rendering --------------------------------------------------------------
@@ -1121,7 +1126,9 @@ class OpenWebUIEffects:
         return out
 
     async def update_chat_meta(self, chat_id: str, mutate: Callable[[dict], None]) -> bool:
-        """Read-modify-write of the `meta` column only, under a row lock. Returns False if absent.
+        """Read-modify-write of the `meta` column only, under a row lock. Returns False if absent,
+        and True both when it wrote and when `mutate` left the meta unchanged (the read
+        found nothing to change, so no UPDATE and no commit were issued).
 
         Deliberately NOT Chats._chat_transaction: that SELECTs the whole row, and on a
         7 MB chat the FOR UPDATE read alone measured 243.6 ms against 7.7 ms for a

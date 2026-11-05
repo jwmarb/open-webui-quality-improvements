@@ -1506,25 +1506,35 @@ async def scenario_registry_reads_through_interface():
 
 
 async def scenario_registry_keep_policy_note_only():
-    """The keep-policy rewrites the parent entry only on absence or status change — a
-    note-only change (same status, new report) must leave the stored entry untouched,
-    so a mid-run report never costs a parent-meta row rewrite. The child record is
-    still saved (the record drives the run); only the parent entry is kept."""
+    """Two claims, both asserted against persisted state rather than in-memory mirrors:
+
+    1. The keep-policy does not rewrite the parent entry on a note-only change (same
+       status, new report) — the stored entry is byte-identical afterwards.
+    2. That note-only change costs NO parent-meta row rewrite: update_chat_meta reads
+       under the lock, finds nothing changed, and issues no UPDATE. The child record is
+       still written, because the record drives the run."""
     rt, fx = fresh(answer("<result>x</result>"))
     rec, _ = await spawn(rt, fx)
     await settle(rt, fx)  # run is terminal ("done"); the entry is too
-    entry = fx.chats["parent"].meta["subagent_runs"][rec.run_id]
-    before = dict(entry)
+    before = dict(fx.chats["parent"].meta["subagent_runs"][rec.run_id])
+    mark = len(fx.host.statements)
     live = rt.runs[rec.run_id]
     live.reports.append({"at": rt.clock(), "message": "a different status line"})  # note-only: status stays "done"
     await rt.registry.register(live, fx)
-    kept = fx.chats["parent"].meta["subagent_runs"].get(rec.run_id)
-    check("keep-policy: a note-only change leaves the parent entry untouched",
+    kept = fx.chats["parent"].meta["subagent_runs"][rec.run_id]
+    check("keep-policy: a note-only change leaves the stored parent entry untouched",
           kept == before and kept.get("status") == "done", {"before": before, "after": kept})
-    check("keep-policy: the note-only change still saved the child record",
-          any("a different status line" == str(r.get("message")) for r in live.reports)
-          and fx.chats[rec.child_chat_id].meta["subagent_run"]["status"] == "done",
-          fx.chats[rec.child_chat_id].meta["subagent_run"].get("status"))
+    window = fx.host.statements[mark:]
+    updates = [s for s in window if s.kind == "update"]
+    check("keep-policy: a note-only change costs no parent-meta rewrite (the one update is the child's)",
+          [s.kind for s in window] == ["select", "update", "select"]
+          and len(updates) == 1 and _where(updates[0], "id", "eq", rec.child_chat_id)
+          and not any(s.kind == "update" and _where(s, "id", "eq", "parent") for s in window),
+          ([s.kind for s in window], [list(s.predicates)[0].value for s in updates]))
+    persisted = fx.chats[rec.child_chat_id].meta["subagent_run"]
+    check("keep-policy: the note-only change still persisted the child record",
+          [r.get("message") for r in persisted.get("reports") or []] == ["a different status line"],
+          persisted.get("reports"))
 
 
 async def scenario_registry_register_persistence():
@@ -1910,6 +1920,42 @@ async def scenario_viewer_one_request_per_tick():
 
 
 
+async def scenario_reload_bridges_pre_registry_tables():
+    """A runtime built BEFORE the registry landed keeps runs/tasks/effects/locks/launching
+    as plain attributes and has no `registry`. A reload onto this code must bridge those
+    five tables into the new registry BY REFERENCE, or every in-flight run is lost and its
+    old _drive coroutine writes into containers the new code never reads.
+
+    Written against the public names deliberately: an earlier version assigned
+    self._runs/_tasks/... which nothing reads, and this scenario is what catches that."""
+    old_version = T.Runtime.VERSION
+    old = types.SimpleNamespace(
+        VERSION="pin: pre-registry", runs={"sub-old": "record"}, tasks={"sub-old": "task"},
+        effects={"sub-old": "fx"}, locks={"run:sub-old": "lock"}, launching={"sub-old"},
+        snapshots={}, ledger={"pin": True}, flush_tasks={}, hc_in_flight=set(), swept=False,
+        wakeups={}, wake_failures={}, pending_wakes={}, wake_tasks={}, wake_again=set(),
+        sweep_task=None)
+    reg = T.shared_registry()
+    orig_runtime = getattr(reg, "runtime", None)
+    try:
+        reg.runtime = old
+        T.Runtime.VERSION = "pin: post-registry"
+        rt2 = T._runtime()
+        check("reload bridge: a pre-registry runtime's five tables are adopted by reference",
+              rt2.runs is old.runs and rt2.tasks is old.tasks and rt2.effects is old.effects
+              and rt2.locks is old.locks and rt2.launching is old.launching,
+              (rt2.runs, rt2.tasks, rt2.effects, rt2.locks, rt2.launching))
+        check("reload bridge: the new runtime reads the old run through the registry",
+              list(rt2.registry.runs) == ["sub-old"] and rt2.runs.get("sub-old") == "record",
+              list(rt2.runs))
+        old.runs["sub-late"] = "written by the old _drive coroutine"
+        check("reload bridge: a later write by the old code is visible to the new code",
+              rt2.runs.get("sub-late") == "written by the old _drive coroutine", list(rt2.runs))
+    finally:
+        T.Runtime.VERSION = old_version
+        reg.runtime = orig_runtime
+
+
 async def scenario_reload_adopts_state():
     """Pin the reload adoption contract: a re-exec with new code must adopt the old
     runtime's state tables by reference, stop its liveness loop, and install itself on
@@ -2003,7 +2049,7 @@ async def main():
               scenario_agent_cache, scenario_wake_single_flight,
               scenario_wake_timeout_keeps_one_task_and_no_stray_exception,
               scenario_sweep_not_awaited_inline, scenario_viewer_one_request_per_tick,
-              scenario_reload_adopts_state]:
+              scenario_reload_bridges_pre_registry_tables, scenario_reload_adopts_state]:
         print(f"--- {s.__name__}")
         try:
             await asyncio.wait_for(s(), 20)
