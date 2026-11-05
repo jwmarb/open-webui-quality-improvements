@@ -252,31 +252,25 @@ check("viewer: posts its height", "iframe:height" in page)
 r = rec(reports=[{"at": 1, "system": True, "message": "[health-check request] noise"},
                  {"at": 2, "message": "Found the leak in tool.py"}],
         result="<result>" + "x" * 5000 + "</result>")
-entry = T.index_entry_from_record(r)
+entry = T.RunRegistry.entry(r)
 check("index entry: carries chat, status, agent and times",
       entry["chat"] == "c" and entry["status"] == "running" and entry["agent"] == "worker"
       and entry["started_at"] == 100.0, entry)
 check("index entry: the note is the last real report, never the answer",
       entry["note"] == "Found the leak in tool.py" and "xxxx" not in json.dumps(entry), entry)
 check("index entry: bounded to one clipped line",
-      len(T.index_note(rec(error="boom " * 200))) <= T.INDEX_NOTE_CHARS)
+      len(T.RunRegistry.note(rec(error="boom " * 200))) <= T.RunRegistry.NOTE_CHARS)
 check("index entry: a failed run's note is its error",
-      T.index_note(rec(status="failed", finished_at=2, error="model 429")) == "model 429")
-check("index helpers: the legacy `run_id -> child_chat_id` string still reads",
-      T.index_entry_chat_id("child-9") == "child-9" and T.index_entry_status("child-9") == ""
-      and T.index_entry_note(7) == "" and T.index_entry_chat_id(None) == "")
-check("index helpers: the dict form reads back what was written",
-      T.index_entry_chat_id(entry) == "c" and T.index_entry_status(entry) == "running"
-      and T.index_entry_agent(entry) == "worker")
-big = {f"sub-{i:04d}": f"child-{i}" for i in range(3 * T.INDEX_ENTRY_MAX)}
-kept = T.prune_index_entries(big)
+      T.RunRegistry.note(rec(status="failed", finished_at=2, error="model 429")) == "model 429")
+big = {f"sub-{i:04d}": f"child-{i}" for i in range(3 * T.RunRegistry.INDEX_MAX)}
+kept = T.RunRegistry.prune(big)
 check("index: every write bounds it to the newest entries, oldest dropped",
-      len(kept) == T.INDEX_ENTRY_MAX and "sub-0000" not in kept and "sub-0599" in kept
+      len(kept) == T.RunRegistry.INDEX_MAX and "sub-0000" not in kept and "sub-0599" in kept
       and "sub-0399" not in kept, (len(kept), sorted(kept)[:1]))
 check("index: an in-bounds index is returned as the same object (no rewrite)",
-      T.prune_index_entries({"a": "b"}) is not None and T.prune_index_entries({"a": "b"}) == {"a": "b"})
+      T.RunRegistry.prune({"a": "b"}) is not None and T.RunRegistry.prune({"a": "b"}) == {"a": "b"})
 check("index: the bound is small enough for one parent (200 x ~200 bytes, not 51 x answers)",
-      T.INDEX_ENTRY_MAX == 200 and T.INDEX_NOTE_CHARS == 160)
+      T.RunRegistry.INDEX_MAX == 200 and T.RunRegistry.NOTE_CHARS == 160)
 
 # --- panel polling contract ------------------------------------------------------
 js = T._VIEWER_JS

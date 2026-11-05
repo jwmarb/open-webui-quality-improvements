@@ -61,8 +61,6 @@ REVIVAL_WINDOW_SECONDS = 6 * 60
 # for the same 51 runs read as meta only. Every read below therefore names its columns.
 AGENT_CACHE_TTL_SECONDS = 30.0   # agent definitions are re-read at most this often
 META_CHUNK_SIZE = 500            # Chat.id.in_(chunk) per statement
-INDEX_ENTRY_MAX = 200            # parent meta.subagent_runs entries kept
-INDEX_NOTE_CHARS = 160           # one clipped status line per index entry (never the answer)
 HEALTHCHECK_TRANSCRIPT_LIMIT = 40    # side-table messages for a health-check brief
 WAKE_ROUNDS = 3                  # follow-up wakes after one that was busy (see _wake)
 
@@ -416,61 +414,117 @@ def transition(rec: RunRecord, to: str, now: float, *, cause: Optional[str] = No
     return True
 
 
-# --- parent index entries ------------------------------------------------------
-# meta.subagent_runs on the parent chat used to be `run_id -> child_chat_id`. It is
-# now `run_id -> small status snapshot` so the panel can read terminal states from the
-# ONE parent chat it already fetches. Production chats still hold the string form, so
-# every reader must accept both — hence these helpers rather than dict access.
+class RunRegistry:
+    """What the system remembers about a run: its record table, its live task/lock
+    tables, and the parent-side index in chat meta. The entry shape — the small status
+    snapshot stored in meta.subagent_runs — is private to this class (see
+    docs/CONTRACT.md:17).
 
-def index_entry_chat_id(entry) -> str:
-    """Child chat id of a meta.subagent_runs entry, old string form or new dict form."""
-    if isinstance(entry, str):
-        return entry
-    if isinstance(entry, dict):
-        return str(entry.get("chat") or "")
-    return ""
-
-
-def index_entry_status(entry) -> str:
-    """Status recorded in an index entry; "" when unknown (the old string form)."""
-    return str(entry.get("status") or "") if isinstance(entry, dict) else ""
-
-
-def index_entry_note(entry) -> str:
-    return str(entry.get("note") or "") if isinstance(entry, dict) else ""
-
-
-def index_entry_agent(entry) -> str:
-    return str(entry.get("agent") or "") if isinstance(entry, dict) else ""
-
-
-def index_note(rec: RunRecord) -> str:
-    """One clipped line for the panel: the last non-system report, else the error.
-
-    Deliberately NOT the run's result: the answer reaches the parent through the
-    briefing, and copying it into the parent's JSON blob is what made a 51-run parent
-    grow into another multi-MB document.
+    meta.subagent_runs on the parent chat used to be `run_id -> child_chat_id`. It is
+    now `run_id -> small status snapshot` so the panel can read terminal states from the
+    ONE parent chat it already fetches. Production chats still hold the string form, so
+    every reader must accept both — hence these helpers rather than dict access.
     """
-    text = ""
-    for report in reversed(rec.reports or []):
-        candidate = "" if report.get("system") else str(report.get("message") or "").strip()
-        if candidate:
-            text = candidate
-            break
-    return " ".join((text or str(rec.error or "")).split())[:INDEX_NOTE_CHARS]
 
+    INDEX_MAX = 200      # parent meta.subagent_runs entries kept
+    NOTE_CHARS = 160     # one clipped status line per index entry (never the answer)
 
-def index_entry_from_record(rec: RunRecord) -> dict:
-    return {"chat": rec.child_chat_id, "status": rec.status, "agent": rec.agent,
-            "started_at": rec.started_at, "finished_at": rec.finished_at, "note": index_note(rec)}
+    def __init__(self, rt: "Runtime") -> None:
+        self._rt = rt
+        self.runs: dict[str, RunRecord] = {}
+        self.tasks: dict[str, asyncio.Task] = {}
+        self.effects: dict[str, Any] = {}       # run_id -> effects bound to a live request
+        self.locks: dict[str, asyncio.Lock] = {}
+        self.launching: set[str] = set()   # spawned, task not yet registered: never an orphan
 
+    # --- entry shape (private) --------------------------------------------
+    @classmethod
+    def entry_chat_id(cls, entry) -> str:
+        """Child chat id of a meta.subagent_runs entry, old string form or new dict form."""
+        if isinstance(entry, str):
+            return entry
+        if isinstance(entry, dict):
+            return str(entry.get("chat") or "")
+        return ""
 
-def prune_index_entries(index: dict, keep: int = INDEX_ENTRY_MAX) -> dict:
-    """Bound the parent index to the newest `keep` entries. Insertion order is spawn
-    order (updating an existing key keeps its position), so the tail is the newest."""
-    if not isinstance(index, dict) or len(index) <= keep:
-        return index
-    return dict(list(index.items())[len(index) - keep:])
+    @classmethod
+    def entry_status(cls, entry) -> str:
+        """Status recorded in an index entry; "" when unknown (the old string form)."""
+        return str(entry.get("status") or "") if isinstance(entry, dict) else ""
+
+    @classmethod
+    def entry_note(cls, entry) -> str:
+        return str(entry.get("note") or "") if isinstance(entry, dict) else ""
+
+    @classmethod
+    def entry_agent(cls, entry) -> str:
+        return str(entry.get("agent") or "") if isinstance(entry, dict) else ""
+
+    @classmethod
+    def note(cls, rec: RunRecord) -> str:
+        """One clipped line for the panel: the last non-system report, else the error.
+
+        Deliberately NOT the run's result: the answer reaches the parent through the
+        briefing, and copying it into the parent's JSON blob is what made a 51-run parent
+        grow into another multi-MB document.
+        """
+        text = ""
+        for report in reversed(rec.reports or []):
+            candidate = "" if report.get("system") else str(report.get("message") or "").strip()
+            if candidate:
+                text = candidate
+                break
+        return " ".join((text or str(rec.error or "")).split())[:cls.NOTE_CHARS]
+
+    @classmethod
+    def entry(cls, rec: RunRecord) -> dict:
+        return {"chat": rec.child_chat_id, "status": rec.status, "agent": rec.agent,
+                "started_at": rec.started_at, "finished_at": rec.finished_at, "note": cls.note(rec)}
+
+    @classmethod
+    def prune(cls, index: dict, keep: Optional[int] = None) -> dict:
+        """Bound the parent index to the newest `keep` entries. Insertion order is spawn
+        order (updating an existing key keeps its position), so the tail is the newest."""
+        if keep is None:
+            keep = cls.INDEX_MAX
+        if not isinstance(index, dict) or len(index) <= keep:
+            return index
+        return dict(list(index.items())[len(index) - keep:])
+
+    # --- the reader interface ---------------------------------------------
+    def get(self, run_id: str) -> Optional[RunRecord]:
+        return self.runs.get(run_id)
+
+    async def for_parent(self, parent_chat_id: str, user_id: str, fx) -> list[RunRecord]:
+        """Runs indexed by this parent chat. Rehydrates from child chats (after a restart).
+
+        Reads the parent's meta and ONE batched meta read for all of its children:
+        the per-child Chats.get_chat_by_id this replaces cost a full 7 MB blob read
+        each, and a chat with 51 indexed runs paid 51 of them per panel, list or wake.
+        """
+        parent = await fx.chat_meta(parent_chat_id)
+        if parent is None or parent[0] != user_id:
+            return []
+        idx = parent[1].get("subagent_runs") or {}
+        idx = idx if isinstance(idx, dict) else {}
+        missing = {run_id: self.entry_chat_id(entry) for run_id, entry in idx.items()
+                   if run_id not in self.runs}
+        child_metas = await fx.chat_metas([c for c in missing.values() if c])
+        out = []
+        for run_id, entry in idx.items():
+            rec = self.runs.get(run_id)
+            if rec is None:
+                child_id = self.entry_chat_id(entry)
+                owner, meta = child_metas.get(child_id, (None, {}))
+                if not owner or owner != user_id:
+                    continue
+                rec = RunRecord.from_json(meta.get("subagent_run") or {})
+                if rec is None or rec.parent_chat_id != parent_chat_id:
+                    continue
+                self.runs[rec.run_id] = rec
+            if rec.owner_user_id == user_id and rec.parent_chat_id == parent_chat_id:
+                out.append(rec)
+        return sorted(out, key=lambda r: r.started_at)
 
 
 # --- rendering --------------------------------------------------------------
@@ -1338,12 +1392,9 @@ class Runtime:
 
     def __init__(self, clock: Callable[[], float] = time.time):
         self.clock = clock
-        self.runs: dict[str, RunRecord] = {}
-        self.tasks: dict[str, asyncio.Task] = {}
-        self.effects: dict[str, Any] = {}       # run_id -> effects bound to a live request
+        self.registry = RunRegistry(self)   # owns runs/tasks/effects/locks/launching
         self.snapshots: dict[str, dict] = {}    # parent_chat_id -> wake context
         self.ledger = Ledger()
-        self.locks: dict[str, asyncio.Lock] = {}
         self.flush_tasks: dict[str, asyncio.Task] = {}
         self.liveness_task: Optional[asyncio.Task] = None
         self.ticking = False
@@ -1353,10 +1404,35 @@ class Runtime:
         self.wakeups: dict[str, asyncio.Event] = {}
         self.wake_failures: dict[str, int] = {}
         self.pending_wakes: dict[str, tuple[str, float, Any]] = {}  # parent -> (owner, due, effects)
-        self.launching: set[str] = set()   # spawned, task not yet registered: never an orphan
         self.wake_tasks: dict[str, asyncio.Task] = {}   # parent -> the ONE in-flight wake (see _wake)
         self.wake_again: set[str] = set()               # parent -> a briefing landed during that wake
         self.sweep_task: Optional[asyncio.Task] = None  # retained so the GC cannot take the sweep mid-flight
+
+
+    # --- read-only views over the registry's tables -------------------------
+    # The tables live on the registry; these expose them by reference so the ~30
+    # existing sites (self.runs[x] = ..., self.launching.add(...)) keep working without
+    # moving, and a reload adopts the registry whole (see _ADOPTED_STATE).
+
+    @property
+    def runs(self) -> dict[str, RunRecord]:
+        return self.registry.runs
+
+    @property
+    def tasks(self) -> dict[str, asyncio.Task]:
+        return self.registry.tasks
+
+    @property
+    def effects(self) -> dict[str, Any]:
+        return self.registry.effects
+
+    @property
+    def locks(self) -> dict[str, asyncio.Lock]:
+        return self.registry.locks
+
+    @property
+    def launching(self) -> set[str]:
+        return self.registry.launching
 
 
     def lock(self, key: str) -> asyncio.Lock:
@@ -1384,40 +1460,14 @@ class Runtime:
         """
         def mutate(meta: dict) -> None:
             idx = meta.get("subagent_runs") if isinstance(meta.get("subagent_runs"), dict) else {}
-            idx[rec.run_id] = index_entry_from_record(rec)
-            meta["subagent_runs"] = prune_index_entries(idx)
+            idx[rec.run_id] = RunRegistry.entry(rec)
+            meta["subagent_runs"] = RunRegistry.prune(idx)
         await fx.update_chat_meta(rec.parent_chat_id, mutate)
 
     async def load_parent_runs(self, parent_chat_id: str, user_id: str, fx) -> list[RunRecord]:
-        """Runs indexed by this parent chat. Rehydrates from child chats (after a restart).
-
-        Reads the parent's meta and ONE batched meta read for all of its children:
-        the per-child Chats.get_chat_by_id this replaces cost a full 7 MB blob read
-        each, and a chat with 51 indexed runs paid 51 of them per panel, list or wake.
-        """
-        parent = await fx.chat_meta(parent_chat_id)
-        if parent is None or parent[0] != user_id:
-            return []
-        idx = parent[1].get("subagent_runs") or {}
-        idx = idx if isinstance(idx, dict) else {}
-        missing = {run_id: index_entry_chat_id(entry) for run_id, entry in idx.items()
-                   if run_id not in self.runs}
-        child_metas = await fx.chat_metas([c for c in missing.values() if c])
-        out = []
-        for run_id, entry in idx.items():
-            rec = self.runs.get(run_id)
-            if rec is None:
-                child_id = index_entry_chat_id(entry)
-                owner, meta = child_metas.get(child_id, (None, {}))
-                if not owner or owner != user_id:
-                    continue
-                rec = RunRecord.from_json(meta.get("subagent_run") or {})
-                if rec is None or rec.parent_chat_id != parent_chat_id:
-                    continue
-                self.runs[rec.run_id] = rec
-            if rec.owner_user_id == user_id and rec.parent_chat_id == parent_chat_id:
-                out.append(rec)
-        return sorted(out, key=lambda r: r.started_at)
+        """Runs indexed by this parent chat. Delegates to the registry's tolerant reader
+        (registry.for_parent), which rehydrates from child chats after a restart."""
+        return await self.registry.for_parent(parent_chat_id, user_id, fx)
 
     async def lineage_of(self, chat_id: str, fx) -> tuple[list[str], Optional[RunRecord]]:
         """The calling chat's ancestry, read from its own persisted run — never from model arguments."""
@@ -1981,7 +2031,7 @@ class Runtime:
                 self.locks.pop(f"run:{run_id}", None)
         # The parent index entry is deliberately kept: the panel reads a run's terminal status
         # from it, and a poll that lands after the entry is gone keeps showing "running" forever.
-        # Entries are small and prune_index_entries() caps them on every write.
+        # Entries are small and RunRegistry.prune() caps them on every write.
 
     async def _alive_elsewhere(self, rec: RunRecord, fx) -> bool:
         """Under Redis, Open WebUI's task registry spans server workers: a run another worker drives is not
@@ -2060,8 +2110,8 @@ def _source_version() -> str:
 
 
 Runtime.VERSION = _source_version()
-_ADOPTED_STATE = ("runs", "tasks", "effects", "snapshots", "ledger", "locks", "flush_tasks", "hc_in_flight", "swept",
-                  "wakeups", "wake_failures", "pending_wakes", "launching", "wake_tasks", "wake_again",
+_ADOPTED_STATE = ("registry", "snapshots", "ledger", "flush_tasks", "hc_in_flight", "swept",
+                  "wakeups", "wake_failures", "pending_wakes", "wake_tasks", "wake_again",
                   "sweep_task")
 
 

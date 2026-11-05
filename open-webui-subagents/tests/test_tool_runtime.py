@@ -241,7 +241,7 @@ async def scenario_basic():
     check("spawn: returns a record at once", rec is not None and err == "" and rec.status == "running", err)
     entry = fx.chats["parent"].meta["subagent_runs"][rec.run_id]
     check("spawn: parent index entry is a status snapshot carrying the child chat",
-          T.index_entry_chat_id(entry) == rec.child_chat_id and T.index_entry_status(entry) == "running"
+          T.RunRegistry.entry_chat_id(entry) == rec.child_chat_id and T.RunRegistry.entry_status(entry) == "running"
           and entry["agent"] == rec.agent and entry["started_at"] == rec.started_at
           and "result" not in json.dumps(entry), entry)
     check("spawn: child is internal + carries the run", fx.chats[rec.child_chat_id].meta["internal"] is True and
@@ -1478,6 +1478,34 @@ async def scenario_legacy_index_entries_still_work():
           index.get("sub-aaaa") == "legacy-child" and isinstance(index.get(rec.run_id), dict), index)
 
 
+async def scenario_registry_reads_through_interface():
+    """for_parent is THE reader: it rehydrates both the legacy bare-string entry and the
+    dict entry from the child chats. No test names the module-level helpers anymore —
+    the tolerant legacy reader lives behind the registry interface."""
+    rt, fx = fresh(answer("<result>x</result>"))
+    rec, _ = await spawn(rt, fx)
+    await settle(rt, fx)
+    # The dict entry already exists from the spawn+finish above. Add a legacy bare-string
+    # entry (the OLD production shape) with its own child chat.
+    index = fx.chats["parent"].meta["subagent_runs"]
+    fx.chats["legacy-child"] = Chat("legacy-child", "u1",
+                                    meta={"internal": True, "type": "subagent",
+                                          "subagent_run": dict(rec.to_json(), run_id="sub-aaaa",
+                                                               child_chat_id="legacy-child",
+                                                               status="done")},
+                                    chat={"history": {"currentId": None, "messages": {}}})
+    index["sub-aaaa"] = "legacy-child"          # the OLD string form
+    rt.runs.clear()
+    runs = await rt.registry.for_parent("parent", "u1", fx)
+    ids = [r.run_id for r in runs]
+    check("registry: for_parent reads back the dict entry run from its child chat",
+          rec.run_id in ids, ids)
+    check("registry: for_parent reads back the legacy bare-string entry run from its child chat",
+          "sub-aaaa" in ids, ids)
+    check("registry: for_parent returns both indexed runs",
+          len(runs) == 2 and rec.run_id in ids and "sub-aaaa" in ids, ids)
+
+
 async def scenario_index_status_and_pruning():
     rt, fx = fresh(answer("<result>done</result>"))
     rec, _ = await spawn(rt, fx)
@@ -1517,7 +1545,7 @@ async def scenario_index_status_and_pruning():
     await rt3.index(rec3, fx3)
     kept = fx3.chats["parent"].meta["subagent_runs"]
     check("index: every write bounds the parent index to the newest entries",
-          len(kept) == T.INDEX_ENTRY_MAX and rec3.run_id in kept and "sub-0000" not in kept, len(kept))
+          len(kept) == T.RunRegistry.INDEX_MAX and rec3.run_id in kept and "sub-0000" not in kept, len(kept))
 
 
 async def scenario_cheap_transcript_reads():
@@ -1864,6 +1892,7 @@ async def main():
               scenario_db_standin_enforcement,
               scenario_install_uninstall_roundtrip,
               scenario_no_blob_reads_on_meta_paths, scenario_legacy_index_entries_still_work,
+              scenario_registry_reads_through_interface,
               scenario_index_status_and_pruning, scenario_cheap_transcript_reads,
               scenario_agent_cache, scenario_wake_single_flight,
               scenario_wake_timeout_keeps_one_task_and_no_stray_exception,
