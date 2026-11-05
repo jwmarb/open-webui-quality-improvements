@@ -1780,6 +1780,65 @@ async def scenario_viewer_one_request_per_tick():
 
 
 
+async def scenario_reload_adopts_state():
+    """Pin the reload adoption contract: a re-exec with new code must adopt the old
+    runtime's state tables by reference, stop its liveness loop, and install itself on
+    the shared registry. FIRST execution of _runtime() in any test — no earlier test
+    touches _runtime, _ADOPTED_STATE, Runtime.VERSION, or liveness_task, so the reload
+    path had never run offline."""
+    old_version = T.Runtime.VERSION
+
+    class _OldRuntime(T.Runtime):
+        # Stand-in for the old class body: the reloaded module compares the old object's
+        # VERSION against the new class's, and a plain T.Runtime() instance would read
+        # back the flipped class attribute as equal and be returned unchanged.
+        VERSION = old_version
+
+    rt1 = _OldRuntime()
+    # Populate every instance table with a distinguishable sentinel.
+    rt1.runs["sub-pin"] = object()
+    rt1.tasks["sub-pin"] = object()
+    rt1.effects["sub-pin"] = object()
+    rt1.snapshots["parent"] = {"model_id": "base"}
+    rt1.locks["pin"] = rt1.lock("pin")
+    rt1.flush_tasks["sub-pin"] = object()
+    rt1.hc_in_flight.add("sub-pin")
+    rt1.swept = True
+    rt1.wakeups["parent"] = asyncio.Event()
+    rt1.wake_failures["parent"] = 1
+    rt1.pending_wakes["parent"] = ("u1", 0.0, object())
+    rt1.launching.add("sub-pin")
+    rt1.wake_tasks["parent"] = object()
+    rt1.wake_again.add("parent")
+    rt1.sweep_task = asyncio.ensure_future(asyncio.sleep(0.5))
+    rt1.liveness_task = asyncio.ensure_future(asyncio.sleep(0.5))
+    reg = T.shared_registry()
+    orig_runtime = reg.runtime
+    reg.runtime = rt1
+    T.Runtime.VERSION = "pin: the reloaded code"
+    try:
+        rt2 = T._runtime()
+        await asyncio.sleep(0.01)  # let the cancelled liveness task process the cancellation
+        # The deny-list is the literal complement of tool.py's _ADOPTED_STATE, not a read of
+        # it: __init__ sets 20 attributes, _ADOPTED_STATE enumerates 16, and the four omitted
+        # are exactly these (verified by AST). A pin that derived the list from the thing it
+        # tests would pass by measuring nothing.
+        deny = frozenset({"clock", "limits", "ticking", "liveness_task"})
+        dropped = [n for n in vars(rt1) if n not in deny and getattr(rt2, n) is not getattr(rt1, n)]
+        check("reload: every state table survives a reload as the same object",
+              not dropped, dropped)
+        check("reload: the old liveness loop is cancelled on reload", rt1.liveness_task.cancelled())
+        check("reload: the reloaded runtime is installed on the shared registry", reg.runtime is rt2)
+    finally:
+        for t in (rt1.liveness_task, rt1.sweep_task):
+            if t is not None and not t.done():
+                t.cancel()
+        T.Runtime.VERSION = old_version
+        reg.runtime = orig_runtime
+
+
+
+
 async def main():
     for s in [scenario_basic, scenario_fanout, scenario_nudge_and_continue, scenario_nudge_ignored_salvage, scenario_fallback,
               scenario_terminal_inheritance, scenario_terminal_default_threaded, scenario_terminal_healthcheck_inherits,
@@ -1801,7 +1860,8 @@ async def main():
               scenario_index_status_and_pruning, scenario_cheap_transcript_reads,
               scenario_agent_cache, scenario_wake_single_flight,
               scenario_wake_timeout_keeps_one_task_and_no_stray_exception,
-              scenario_sweep_not_awaited_inline, scenario_viewer_one_request_per_tick]:
+              scenario_sweep_not_awaited_inline, scenario_viewer_one_request_per_tick,
+              scenario_reload_adopts_state]:
         print(f"--- {s.__name__}")
         try:
             await asyncio.wait_for(s(), 20)
