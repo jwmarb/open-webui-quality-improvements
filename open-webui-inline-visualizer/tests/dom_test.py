@@ -339,6 +339,10 @@ async def main() -> int:
         last_block = css[css.rindex(":root{"):]
         check("--color-text-primary:#E7E9EE" in last_block.replace(" ", ""),
               "export: dark tokens are last and win over :root", last_block[:120])
+        check(last_block.count("--color-text-primary:") == 1,
+              "export: each token is emitted once (deduped)")
+        check("--c-fill" not in last_block,
+              "export: a token not set on :root is skipped, not emptied")
         check(".iv-test-probe" in css, "export: the widget's own <style> is included")
         check(css.index(".iv-test-probe") < css.rindex(":root{"),
               "export: widget styles come before the token override")

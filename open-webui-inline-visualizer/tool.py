@@ -520,15 +520,28 @@ RUNTIME_JS = r"""
   // data-theme attribute.
   function exportCSS() {
     var cs = getComputedStyle(doc.documentElement);
-    var vars = "";
-    for (var i = 0; i < cs.length; i++) {
-      var prop = cs[i];
-      if (prop.indexOf("--") === 0) vars += prop + ":" + cs.getPropertyValue(prop).trim() + ";";
-    }
     // Every <style>, not just the wrapper's: the model may ship its own.
     var css = "";
     var styles = doc.querySelectorAll("style");
     for (var j = 0; j < styles.length; j++) css += styles[j].textContent + "\n";
+    // Names to resolve: every `--token:` in the document's <style> (THEME_CSS
+    // plus any the widget adds), plus, on engines that enumerate custom
+    // properties by index, those too — that leg covers <link> sheets and runtime
+    // setProperty. Chromium 131 exposes none by index, so for it the list is just
+    // the <style> declarations; indexing `cs` used to leave this block empty.
+    // getPropertyValue works on every build. The regex has no left boundary, so
+    // selectors like `.a--b` add junk names — harmless: only names that resolve
+    // to a value are kept.
+    var seen = {}, names = [];
+    function add(n) { if (n && !seen[n]) { seen[n] = 1; names.push(n); } }
+    var m, re = /--[\w-]+(?=\s*:)/g;
+    while ((m = re.exec(css)) !== null) add(m[0]);
+    for (var k = 0; k < cs.length; k++) { var p = cs[k]; if (p && p.indexOf("--") === 0) add(p); }
+    var vars = "";
+    for (var i = 0; i < names.length; i++) {
+      var val = cs.getPropertyValue(names[i]).trim();
+      if (val) vars += names[i] + ":" + val + ";";
+    }
     // The resolved values go last: THEME_CSS's plain :root has the same
     // specificity, and the [data-theme] block cannot match inside an <img>.
     return css + ":root{" + vars + "}";

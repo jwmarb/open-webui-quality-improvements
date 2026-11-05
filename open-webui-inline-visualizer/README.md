@@ -274,9 +274,9 @@ The suite runs against real Chromium through the same sandbox Open WebUI uses.
 ```bash
 export LD_LIBRARY_PATH=$CONDA_PREFIX/lib     # only if libnspr4/libnss3 are not system libraries
 python tests/filter_test.py                   # 18 filter-injection assertions, no server needed
-python tests/install_test.py                  # 23 installer assertions: credentials, .env, TLS (real self-signed server)
+python tests/install_test.py                  # 31 installer assertions: credentials, .env, TLS (real self-signed server)
 python tests/render_test.py --theme light   # 18 fixtures, pixels + errors (run_tests.sh does both themes)
-python tests/dom_test.py                     # 58 token / ramp / tooltip / theme / CSP / export assertions
+python tests/dom_test.py                     # 60 token / ramp / tooltip / theme / CSP / export assertions
 python tests/tool_flow_test.py               # 35 tool-logic assertions with a browser-backed event_call
 python tests/e2e.py --theme dark             # live Open WebUI + model, end to end
 python tests/e2e.py --same-origin off        # the default sandbox: height comes only from iframe:height
