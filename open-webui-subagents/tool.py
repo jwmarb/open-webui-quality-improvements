@@ -526,6 +526,25 @@ class RunRegistry:
                 out.append(rec)
         return sorted(out, key=lambda r: r.started_at)
 
+    @classmethod
+    def projection(cls, runs: list[RunRecord], now: float, preview_chars: int = 600) -> list[dict]:
+        """The row payload the panel consumes: one row per run, from the record table.
+        Pure — it takes the runs and a clock and touches no instance state, so
+        render_viewer_html (and the pure-logic suite) can call it with no host.
+        """
+        rows = []
+        for rec in runs:
+            last_report = rec.reports[-1]["message"] if rec.reports else ""
+            rows.append({
+                "run_id": rec.run_id, "agent": rec.agent, "status": rec.status, "child": rec.child_chat_id,
+                "started_at": rec.started_at, "finished_at": rec.finished_at,
+                "elapsed": fmt_duration((rec.finished_at or now) - rec.started_at),
+                "report": clip(str(last_report), preview_chars),
+                "preview": clip(extract_result_text(rec.result or ""), preview_chars) if rec.result else "",
+                "salvaged": rec.salvaged_from or "", "task": clip(rec.task, 200),
+            })
+        return rows
+
     # --- the write path -----------------------------------------------------
     async def _save(self, rec: RunRecord, fx) -> None:
         """Persist the child record. Always swallows: the in-memory record still
@@ -850,18 +869,6 @@ def compose_briefing(notices: list[Notice], runs: dict[str, RunRecord], max_outp
 # 2. Viewer
 # ---------------------------------------------------------------------------
 
-def _row_json(rec: RunRecord, now: float, preview_chars: int = 600) -> dict:
-    last_report = rec.reports[-1]["message"] if rec.reports else ""
-    return {
-        "run_id": rec.run_id, "agent": rec.agent, "status": rec.status, "child": rec.child_chat_id,
-        "started_at": rec.started_at, "finished_at": rec.finished_at,
-        "elapsed": fmt_duration((rec.finished_at or now) - rec.started_at),
-        "report": clip(str(last_report), preview_chars),
-        "preview": clip(extract_result_text(rec.result or ""), preview_chars) if rec.result else "",
-        "salvaged": rec.salvaged_from or "", "task": clip(rec.task, 200),
-    }
-
-
 _VIEWER_CSS = """
 :root{--bg:#fff;--fg:#1f2328;--mut:#656d76;--bd:#d0d7de;--card:#f6f8fa;--run:#0969da;--ok:#1a7f37;--bad:#cf222e;--warn:#9a6700}
 @media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--mut:#9198a1;--bd:#30363d;--card:#161b22;--run:#4493f8;--ok:#3fb950;--bad:#f85149;--warn:#d29922}}
@@ -1021,15 +1028,16 @@ PANEL_DATA_ID = "sa-data"  # also read by _VIEWER_JS; marks an embed as our pane
 
 def render_viewer_html(runs: list[RunRecord], parent_chat_id: str, now: float, *, refresh_seconds: int = 3,
                        scope: Optional[list[str]] = None, title: str = "Subagents") -> str:
+    rows = RunRegistry.projection(runs, now)
     payload = {"parent": parent_chat_id, "refresh": refresh_seconds, "scope": scope, "at": now,
-               "runs": [_row_json(r, now) for r in runs]}
+               "runs": rows}
     # JSON inside <script type=application/json>: escape "<" so no stored text can close the tag.
     data = json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     noscript_rows = "".join(
-        f'<div class="row"><div class="top"><span class="id">{html.escape(r.run_id)}</span>'
-        f'<span class="agent">{html.escape(r.agent)}</span><span class="pill {html.escape(r.status)}">{html.escape(r.status)}</span>'
-        f'<a class="open" href="/c/{html.escape(r.child_chat_id)}" target="_blank" rel="noopener">Open session ↗</a></div></div>'
-        for r in runs)
+        f'<div class="row"><div class="top"><span class="id">{html.escape(row["run_id"])}</span>'
+        f'<span class="agent">{html.escape(row["agent"])}</span><span class="pill {html.escape(row["status"])}">{html.escape(row["status"])}</span>'
+        f'<a class="open" href="/c/{html.escape(row["child"])}" target="_blank" rel="noopener">Open session ↗</a></div></div>'
+        for row in rows)
     return (
         "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width'>"
         f"<style>{_VIEWER_CSS}</style></head><body>"

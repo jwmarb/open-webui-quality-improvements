@@ -1936,17 +1936,18 @@ async def scenario_viewer_one_request_per_tick():
     running = T.RunRecord(run_id="sub-bbbb", agent="worker", model_id="subagent-worker",
                           task="t", owner_user_id="u1", parent_chat_id="parent", parent_message_id="a0",
                           child_chat_id="child-b", lineage=[], status="running", started_at=950.0)
+    done_row = T.RunRegistry.projection([done], now)[0]
     check("viewer: a finished run's projection shows done, with its session link",
-          T._row_json(done, now)["status"] == "done" and T._row_json(done, now)["child"] == "child-a",
-          T._row_json(done, now))
+          done_row["status"] == "done" and done_row["child"] == "child-a", done_row)
+    running_row = T.RunRegistry.projection([running], now)[0]
     check("viewer: a running run's projection stays running",
-          T._row_json(running, now)["status"] == "running" and T._row_json(running, now)["child"] == "child-b",
-          T._row_json(running, now))
+          running_row["status"] == "running" and running_row["child"] == "child-b", running_row)
     page = T.render_viewer_html([done, running], "parent", now)
     m = re.search(r"<script type='application/json' id='" + re.escape(T.PANEL_DATA_ID) + r"'>(.*?)</script>", page, re.S)
     data = json.loads(m.group(1)) if m else {}
     check("viewer: the panel consumes a projection with one row per run, keyed by status and session",
-          data.get("parent") == "parent" and [r["run_id"] for r in data.get("runs", [])] == ["sub-aaaa", "sub-bbbb"]
+          data.get("parent") == "parent" and data.get("runs") == T.RunRegistry.projection([done, running], now)
+          and [r["run_id"] for r in data.get("runs", [])] == ["sub-aaaa", "sub-bbbb"]
           and [r["status"] for r in data.get("runs", [])] == ["done", "running"]
           and [r["child"] for r in data.get("runs", [])] == ["child-a", "child-b"], data)
     check("viewer: the panel refresh valve default is 8 s", T.Limits().panel_refresh_seconds == 8)
