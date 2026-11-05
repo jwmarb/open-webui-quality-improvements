@@ -1619,6 +1619,7 @@ async def scenario_registry_transition_is_one_call():
     check("transition: a launch-failed move on an already-terminal record is a no-op",
           ok3 is False and rec3.status == "failed", (ok3, rec3.status))
 
+
 async def scenario_child_record_key_is_one_home():
     """The persisted child record is named once (RunRegistry.RECORD_KEY), produced once
     (RunRegistry.child_meta), and every reader — the startup sweep included — looks it
@@ -1626,13 +1627,13 @@ async def scenario_child_record_key_is_one_home():
     dict was."""
     rt, fx = fresh(answer("<result>x</result>"))
     rec, _ = await spawn(rt, fx)
-    await settle(rt, fx)
-    meta = fx.chats[rec.child_chat_id].meta
+    spawn_meta = fx.chats[rec.child_chat_id].meta
     check("child record: the child meta carries exactly one record key, named by the registry",
-          [k for k in meta if k.startswith("subagent_run")] == [T.RunRegistry.RECORD_KEY]
-          and meta[T.RunRegistry.RECORD_KEY]["run_id"] == rec.run_id, list(meta))
+          [k for k in spawn_meta if k.startswith("subagent_run")] == [T.RunRegistry.RECORD_KEY]
+          and spawn_meta[T.RunRegistry.RECORD_KEY]["run_id"] == rec.run_id, list(spawn_meta))
     check("child record: the spawn-produced meta is exactly what child_meta emits (byte-identical)",
-          json.dumps(meta) == json.dumps(T.RunRegistry.child_meta(rec)), (meta, T.RunRegistry.child_meta(rec)))
+          json.dumps(spawn_meta) == json.dumps(T.RunRegistry.child_meta(rec)), (spawn_meta, T.RunRegistry.child_meta(rec)))
+    await settle(rt, fx)
     # A chat whose meta was built by child_meta (record still running) is found by the
     # sweep and reconciled — the sweep rehydrates through the same key.
     stale = dict(T.RunRegistry.child_meta(rec))
@@ -1649,8 +1650,6 @@ async def scenario_child_record_key_is_one_home():
     check("child record: the startup sweep rehydrates a child_meta-built chat through the same key",
           "sub-bead" in rt2.runs and rt2.runs["sub-bead"].status == "failed"
           and rt2.runs["sub-bead"].cause == "orphaned", rt2.runs.get("sub-bead"))
-
-
 
 
 async def scenario_index_status_and_pruning():
@@ -1924,8 +1923,78 @@ async def scenario_viewer_one_request_per_tick():
         check("viewer: the real merge() marks a running row unknown when its entry vanishes",
               got.get("entries_gone") == "unknown,unknown,unknown,unknown", got)
         pathlib.Path(path).unlink(missing_ok=True)
+        # Cross-language agreement: the SAME parent meta the registry wrote must fold —
+        # through the shipped merge() in node — to the same status vector the registry
+        # emits (for_parent -> projection) at every moment the entries are present.
+        # One fixture: four runs, three moments — spawn, two done, all done plus
+        # briefed and pruned (the keep-policy moment: the terminal entries stay).
+        # The vanished-entry moment is deliberately NOT here: there the JS fold
+        # degrades a running row to "unknown" while the Python projection still
+        # reads "done" from the record — a real asymmetry, pinned by the separate
+        # check above.
+        now_x = 2000.0
+        xrecs = {
+            rid: T.RunRecord(run_id=rid, agent="researcher", model_id="subagent-researcher",
+                             task=f"task {rid}", owner_user_id="u1", parent_chat_id="parent-x",
+                             parent_message_id="a0", child_chat_id=f"child-{rid}", lineage=[],
+                             started_at=100.0 + i)
+            for i, rid in enumerate(("sub-1111", "sub-2222", "sub-3333", "sub-4444"))
+        }
+        rt_x, fx_x = fresh(answer("<result>x</result>"))
+        rt_x.runs.update(xrecs)
+        fx_x.add_parent("parent-x")
+        spawn_meta = {rid: T.RunRegistry.entry(r) for rid, r in xrecs.items()}
+        fx_x.chats["parent-x"].meta[T.RunRegistry.INDEX_KEY] = spawn_meta
+
+        async def py_vector():
+            runs = await rt_x.registry.for_parent("parent-x", "u1", fx_x)
+            return [row["status"] for row in T.RunRegistry.projection(runs, now_x)]
+
+        vecs = {"spawn": await py_vector()}
+        for rid in ("sub-1111", "sub-2222"):
+            xrecs[rid].status = "done"
+            xrecs[rid].finished_at = 200.0
+        two_meta = {rid: T.RunRegistry.entry(r) for rid, r in xrecs.items()}
+        fx_x.chats["parent-x"].meta[T.RunRegistry.INDEX_KEY] = two_meta
+        vecs["two_done"] = await py_vector()
+        for rid in ("sub-3333", "sub-4444"):
+            xrecs[rid].status = "done"
+            xrecs[rid].finished_at = 200.0
+        rt_x.ledger.briefed_done.update(xrecs)
+        rt_x.prune()   # process-local state (tasks/effects/wakeups/locks) drops; the index entries stay
+        all_meta = {rid: T.RunRegistry.entry(r) for rid, r in xrecs.items()}
+        fx_x.chats["parent-x"].meta[T.RunRegistry.INDEX_KEY] = all_meta
+        vecs["all_done_pruned"] = await py_vector()
+
+        seed = T.RunRegistry.projection([xrecs[r] for r in ("sub-1111", "sub-2222", "sub-3333", "sub-4444")], now_x)
+        harness2 = (
+            "var data = {parent:'parent-x', refresh:3, at:2000, runs:" + json.dumps(seed) + "};\n"
+            + frag +
+            "var out = {};\n"
+            "function snap(k){ out[k] = data.runs.map(function(r){return r.status;}).join(','); }\n"
+            "merge({meta:{subagent_runs:" + json.dumps(spawn_meta) + "}}); snap('spawn');\n"
+            "merge({meta:{subagent_runs:" + json.dumps(two_meta) + "}}); snap('two_done');\n"
+            "merge({meta:{subagent_runs:" + json.dumps(all_meta) + "}}); snap('all_done_pruned');\n"
+            "console.log(JSON.stringify(out));\n")
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
+            fh.write(harness2)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            proc = types.SimpleNamespace(stdout="", stderr="agreement harness timed out (10 s)")
+        try:
+            got_x = json.loads(proc.stdout.strip().splitlines()[-1])
+        except Exception:
+            got_x = {"error": (proc.stderr or proc.stdout)[:400]}
+        check("viewer: the shipped fold and the registry projection agree on the same parent meta",
+              got_x.get("spawn") == ",".join(vecs["spawn"])
+              and got_x.get("two_done") == ",".join(vecs["two_done"])
+              and got_x.get("all_done_pruned") == ",".join(vecs["all_done_pruned"]),
+              (got_x, {k: ",".join(v) for k, v in vecs.items()}))
+        pathlib.Path(path).unlink(missing_ok=True)
     else:
-        print("(node not installed: viewer JS syntax check and merge behaviour skipped)")
+        print("(node not installed: viewer JS syntax check, merge behaviour and the cross-language agreement check skipped)")
     # The projection the panel consumes: one row per run, keyed by status and child session.
     # (The index-entry-driven merge behaviour is covered by the node harness above.)
     now = 1000.0
