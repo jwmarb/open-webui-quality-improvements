@@ -400,6 +400,28 @@ class RunRecord:
 
 
 
+@dataclass(frozen=True)
+class DelegationRequest:
+    """What a caller asks for: one self-contained task for one named agent.
+    Frozen so a half-built request cannot be mutated between the refusal
+    checks and the spawn."""
+    agent_name: str
+    task: str
+    context: str
+    model: str
+    parent_chat_id: str
+    parent_message_id: Optional[str]
+    snapshot: dict
+    system_origin: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class DelegationRefused:
+    """Why a delegation was not started: the model-facing reason, verbatim.
+    Lives beside RunRecord so Tools (the model-facing surface) owns the prose
+    and Runtime stays free of it."""
+    reason: str
+
 
 class RunRegistry:
     """What the system remembers about a run: its record table, its live task/lock
@@ -582,6 +604,13 @@ class RunRegistry:
                        log_label: Optional[str] = None) -> None:
         """Remember this run: persist its child record, then refresh its parent entry.
 
+        When ``rec.run_id`` is empty this call allocates it: it reads the parent's
+        index (entries that cannot be rehydrated still block their ids) and calls
+        ``make_run_id`` over the union of the live runs and the indexed ids. The
+        allocated id is set on the record and the record is placed in the runs table
+        before any persistence, so a launch that fails after the allocation still has
+        an id to transition.
+
         The child write always swallows (the in-memory record still drives the run).
         The parent entry write is swallowed by default — a mid-run report must not
         fail on a parent-meta hiccup — and propagates only when ``propagate_parent``
@@ -590,6 +619,15 @@ class RunRegistry:
         the failure is logged as a parent-index write that follows an attempted child
         write.
         """
+        if not rec.run_id:
+            try:
+                found = await fx.chat_meta(rec.parent_chat_id)
+                index = (found[1].get(self.INDEX_KEY) or {}) if found else {}
+                indexed = set(index) if isinstance(index, dict) else set()
+            except Exception:
+                indexed = set()
+            rec.run_id = make_run_id(set(self.runs) | indexed)
+            self.runs[rec.run_id] = rec
         await self._save(rec, fx)
         try:
             await self._index_write(rec, fx)
@@ -1592,63 +1630,67 @@ class Runtime:
 
     # --- spawn ----------------------------------------------------------
 
-    async def spawn(self, fx, *, agent_name: str, task: str, context: str, model: str, user: dict,
-                    parent_chat_id: str, parent_message_id: Optional[str], snapshot: dict,
-                    system_origin: Optional[str] = None) -> tuple[Optional[RunRecord], str]:
-        if not task or not task.strip():
-            return None, "task must not be empty — and it must be self-contained: the subagent sees no conversation."
-        if not parent_chat_id or not user.get("id"):
-            return None, "a saved chat and a signed-in user are required."
-        if parent_chat_id.startswith("local:") or parent_chat_id.startswith("channel:"):
-            return None, "subagents need a saved chat (not a temporary chat or channel)."
+    async def spawn(self, fx, request: DelegationRequest, caller: dict) -> tuple[Optional[RunRecord], str]:
+        """Start one delegation. The refusal checks (unknown agent, healthcheck by
+        hand, empty task, temporary chat, lineage rejection, capacity) live in
+        Tools — the model-facing surface — so this method assumes the request is
+        valid and only does the spawn: agent lookup, record creation, registration
+        (which allocates the run id), child-chat creation, and task start.
+
+        Returns ``(record, "")`` on success, ``(None, reason)`` on a launch failure."""
         agents = await fx.load_agents()
-        lineage, caller_run = await self.lineage_of(parent_chat_id, fx)
-        agent = find_agent(agents, agent_name)
+        lineage, caller_run = await self.lineage_of(request.parent_chat_id, fx)
+        agent = find_agent(agents, request.agent_name)
         if agent is None:
-            # The roster above may be up to AGENT_CACHE_TTL_SECONDS old: re-read once before
-            # telling the model the agent does not exist, so a just-installed agent works now.
+            # The roster above may be up to AGENT_CACHE_TTL_SECONDS old: re-read once
+            # so a just-installed agent works now (Tools already refused the unknown
+            # case; this is the defensive re-read for a rename between check and spawn).
             agents = await fx.load_agents(force=True)
-            agent = find_agent(agents, agent_name)
+            agent = find_agent(agents, request.agent_name)
         if agent is None:
-            names = ", ".join(a.name for a in spawnable_agents(agents, lineage)) or "(none — run install.py)"
-            return None, f'Unknown agent "{agent_name}". Available agents: {names}.'
-        if agent.name == HEALTHCHECK_AGENT and system_origin is None:
-            return None, "the healthcheck agent is spawned automatically; it cannot be delegated to by hand."
-        refusal = lineage_rejection(lineage, agent, system=system_origin is not None)
+            # Tools already refused the unknown case; this is the defensive guard for a
+            # rename between the check and the spawn. Not model-facing prose.
+            return None, "agent not found"
+        # Defensive checks (Tools.subagent does the same checks with model-facing
+        # prose; these guards keep rt.spawn safe when called directly, e.g. from
+        # request_health_check or from tests).
+        if request.agent_name == HEALTHCHECK_AGENT and request.system_origin is None:
+            return None, "healthcheck by hand"
+        refusal = lineage_rejection(lineage, agent, system=request.system_origin is not None)
         if refusal:
             names = ", ".join(a.name for a in spawnable_agents(agents, lineage)) or "none"
             return None, f"{refusal} Agents you may call: {names}."
-        chain = fallback_chain(agent, model)
         running = sum(1 for r in self.runs.values() if r.status == "running" and r.run_id in self.tasks)
         if self.limits.max_concurrent != -1 and running >= self.limits.max_concurrent:
-            return None, f"subagent capacity reached ({running} running). Wait for a briefing, or cancel one."
+            return None, "capacity reached"
+        chain = fallback_chain(agent, request.model)
         now = self.clock()
-        try:
-            found = await fx.chat_meta(parent_chat_id)
-            index = (found[1].get(RunRegistry.INDEX_KEY) or {}) if found else {}
-            indexed = set(index) if isinstance(index, dict) else set()
-        except Exception:
-            indexed = set()
         rec = RunRecord(
-            run_id=make_run_id(set(self.runs) | indexed), agent=agent.name, model_id=agent.model_id, task=task.strip(),
-            owner_user_id=user["id"], parent_chat_id=parent_chat_id, parent_message_id=parent_message_id,
-            child_chat_id=_uuid(), lineage=lineage, started_at=now, last_activity_at=now,
-            fallback_chain=chain, health_check_of=system_origin, context=context or "",
-            terminal_id=snapshot.get("terminal_id"))
+            run_id="", agent=agent.name, model_id=agent.model_id, task=request.task.strip(),
+            owner_user_id=caller["id"], parent_chat_id=request.parent_chat_id,
+            parent_message_id=request.parent_message_id, child_chat_id=_uuid(),
+            lineage=lineage, started_at=now, last_activity_at=now,
+            fallback_chain=chain, health_check_of=request.system_origin,
+            context=request.context or "", terminal_id=request.snapshot.get("terminal_id"))
         can_delegate = [a.name for a in spawnable_agents(agents, [*lineage, agent.name])]
         prompt = child_prompt(rec.task, rec.context, agent, lineage, can_delegate)
+        lock = None
         try:
-            # Registered before anything can fail half-way, so a cancel during launch finds it; `launching`
-            # keeps the tick and the orphan sweep from failing it before its task exists, and the run lock makes
-            # message/interrupt/cancel wait until the launch has a task to act on.
-            await self.lock(f"run:{rec.run_id}").acquire()
-            self.launching.add(rec.run_id)
-            self.runs[rec.run_id] = rec
-            self.effects[rec.run_id] = fx
-            if parent_chat_id not in self.snapshots or snapshot:
-                self.snapshots[parent_chat_id] = snapshot
-            um, am = await fx.create_child_chat(rec, prompt, chain[0])
+            # register allocates the run_id (reads the parent index, calls make_run_id)
+            # and places the record in the runs table before any persistence, so a
+            # launch that fails after the allocation still has an id to transition.
             await self.registry.register(rec, fx, propagate_parent=True)
+            # Registered before anything can fail half-way, so a cancel during launch finds it;
+            # `launching` keeps the tick and the orphan sweep from failing it before its task
+            # exists, and the run lock makes message/interrupt/cancel wait until the launch
+            # has a task to act on.
+            lock = self.lock(f"run:{rec.run_id}")
+            await lock.acquire()
+            self.launching.add(rec.run_id)
+            self.effects[rec.run_id] = fx
+            if request.parent_chat_id not in self.snapshots or request.snapshot:
+                self.snapshots[request.parent_chat_id] = request.snapshot
+            um, am = await fx.create_child_chat(rec, prompt, chain[0])
             self.tasks[rec.run_id] = await fx.start_task(
                 rec.child_chat_id, self._drive(rec, agent, fx, um, am, [{"role": "user", "content": prompt}]))
         except Exception as exc:
@@ -1657,7 +1699,8 @@ class Runtime:
             return None, f"failed to launch the subagent: {exc}"
         finally:
             self.launching.discard(rec.run_id)
-            self.lock(f"run:{rec.run_id}").release()
+            if lock is not None:
+                lock.release()
         if rec.status != "running":  # cancelled during the launch window
             await fx.stop_child(rec.child_chat_id)
         self.ensure_liveness()
@@ -1829,13 +1872,17 @@ class Runtime:
         try:
             excerpt = transcript_excerpt(await self._transcript_tail(target, fx))
             user = {"id": target.owner_user_id}
-            hc, err = await self.spawn(fx, agent_name=HEALTHCHECK_AGENT, task=build_healthcheck_task(target, trigger, excerpt),
-                                       context="", model="", user=user, parent_chat_id=target.parent_chat_id,
-                                       parent_message_id=target.parent_message_id,
-                                       # Merge, don't replace: a truthy snapshot overwrites the parent's wake
-                                       # context in Runtime.snapshots, which the next briefing wake would use.
-                                       snapshot={**(self.snapshots.get(target.parent_chat_id) or {}), "terminal_id": target.terminal_id},
-                                       system_origin=target.run_id)
+            hc, err = await self.spawn(fx, DelegationRequest(
+                agent_name=HEALTHCHECK_AGENT,
+                task=build_healthcheck_task(target, trigger, excerpt),
+                context="", model="",
+                parent_chat_id=target.parent_chat_id,
+                parent_message_id=target.parent_message_id,
+                # Merge, don't replace: a truthy snapshot overwrites the parent's wake
+                # context in Runtime.snapshots, which the next briefing wake would use.
+                snapshot={**(self.snapshots.get(target.parent_chat_id) or {}), "terminal_id": target.terminal_id},
+                system_origin=target.run_id,
+            ), user)
             if hc is None:
                 return False
             target.health_check_run = hc.run_id
@@ -2357,9 +2404,46 @@ class Tools:
             return "Error: request context not available."
         rt, fx = await self._rt_for(__request__)
         meta = __metadata__ or {}
-        rec, err = await rt.spawn(fx, agent_name=agent, task=task, context=context, model=model, user=__user__ or {},
-                                  parent_chat_id=__chat_id__ or meta.get("chat_id") or "",
-                                  parent_message_id=__message_id__, snapshot=self._snapshot(meta))
+        parent_chat_id = __chat_id__ or meta.get("chat_id") or ""
+        user = __user__ or {}
+        # --- refusal checks: the model-facing prose lives here, not in Runtime ---
+        if not task or not task.strip():
+            return "Error: task must not be empty — and it must be self-contained: the subagent sees no conversation."
+        if not parent_chat_id or not user.get("id"):
+            return "Error: a saved chat and a signed-in user are required."
+        if parent_chat_id.startswith("local:") or parent_chat_id.startswith("channel:"):
+            return "Error: subagents need a saved chat (not a temporary chat or channel)."
+        agents = await fx.load_agents()
+        lineage, caller_run = await rt.lineage_of(parent_chat_id, fx)
+        agent_def = find_agent(agents, agent)
+        if agent_def is None:
+            # The roster above may be up to AGENT_CACHE_TTL_SECONDS old: re-read once before
+            # telling the model the agent does not exist, so a just-installed agent works now.
+            agents = await fx.load_agents(force=True)
+            agent_def = find_agent(agents, agent)
+        if agent_def is None:
+            names = ", ".join(a.name for a in spawnable_agents(agents, lineage)) or "(none — run install.py)"
+            return f'Error: Unknown agent "{agent}". Available agents: {names}.'
+        if agent_def.name == HEALTHCHECK_AGENT:
+            return "Error: the healthcheck agent is spawned automatically; it cannot be delegated to by hand."
+        refusal = lineage_rejection(lineage, agent_def, system=False)
+        if refusal:
+            names = ", ".join(a.name for a in spawnable_agents(agents, lineage)) or "none"
+            return f"Error: {refusal} Agents you may call: {names}."
+        running = sum(1 for r in rt.runs.values() if r.status == "running" and r.run_id in rt.tasks)
+        if rt.limits.max_concurrent != -1 and running >= rt.limits.max_concurrent:
+            return f"Error: subagent capacity reached ({running} running). Wait for a briefing, or cancel one."
+        # --- the spawn ---
+        request = DelegationRequest(
+            agent_name=agent,
+            task=task,
+            context=context,
+            model=model,
+            parent_chat_id=parent_chat_id,
+            parent_message_id=__message_id__,
+            snapshot=self._snapshot(meta),
+        )
+        rec, err = await rt.spawn(fx, request, user)
         if rec is None:
             return f"Error: {err}"
         if self.valves.show_panel:

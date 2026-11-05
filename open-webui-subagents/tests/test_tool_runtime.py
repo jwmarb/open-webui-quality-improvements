@@ -200,9 +200,13 @@ def fresh(script, **kw):
 
 
 async def spawn(rt, fx, agent="researcher", task="Find X", parent="parent", user="u1", **kw):
-    return await rt.spawn(fx, agent_name=agent, task=task, context=kw.get("context", ""), model=kw.get("model", ""),
-                          user={"id": user}, parent_chat_id=parent, parent_message_id="a0", snapshot=kw.get("snapshot", {"model_id": "base"}),
-                          system_origin=kw.get("system_origin"))
+    request = T.DelegationRequest(
+        agent_name=agent, task=task, context=kw.get("context", ""), model=kw.get("model", ""),
+        parent_chat_id=parent, parent_message_id="a0",
+        snapshot=kw.get("snapshot", {"model_id": "base"}),
+        system_origin=kw.get("system_origin"),
+    )
+    return await rt.spawn(fx, request, {"id": user})
 
 
 async def settle(rt, fx, rounds=60):
@@ -429,17 +433,20 @@ async def scenario_health_check_missing():
 
 async def scenario_refusals():
     rt, fx = fresh(answer("<result>x</result>"))
-    _, err = await spawn(rt, fx, agent="nope")
-    check("refuse: unknown agent lists the roster", "Unknown agent" in err and "researcher" in err and "healthcheck" not in err, err)
-    _, err = await spawn(rt, fx, agent="healthcheck")
-    check("refuse: healthcheck by hand", "spawned automatically" in err)
-    _, err = await spawn(rt, fx, task="   ")
-    check("refuse: empty task", "must not be empty" in err)
-    _, err = await spawn(rt, fx, parent="local:abc")
-    check("refuse: temporary chat", "saved chat" in err)
-    rt.limits.max_concurrent = 0
-    _, err = await spawn(rt, fx)
-    check("refuse: capacity", "capacity" in err)
+    tools = T.Tools()
+    req = fx.host.request
+    with tools_over(rt, fx):
+        out = await tools.subagent(agent="nope", task="Find X", __request__=req, __user__={"id": "u1"}, __chat_id__="parent")
+        check("refuse: unknown agent lists the roster", "Unknown agent" in out and "researcher" in out and "healthcheck" not in out, out)
+        out = await tools.subagent(agent="healthcheck", task="Find X", __request__=req, __user__={"id": "u1"}, __chat_id__="parent")
+        check("refuse: healthcheck by hand", "spawned automatically" in out)
+        out = await tools.subagent(agent="researcher", task="   ", __request__=req, __user__={"id": "u1"}, __chat_id__="parent")
+        check("refuse: empty task", "must not be empty" in out)
+        out = await tools.subagent(agent="researcher", task="Find X", __request__=req, __user__={"id": "u1"}, __chat_id__="local:abc")
+        check("refuse: temporary chat", "saved chat" in out)
+        tools.valves.max_concurrent = 0
+        out = await tools.subagent(agent="researcher", task="Find X", __request__=req, __user__={"id": "u1"}, __chat_id__="parent")
+        check("refuse: capacity", "capacity" in out)
 
 
 async def scenario_nesting():
@@ -1437,8 +1444,10 @@ async def scenario_no_blob_reads_on_meta_paths():
     await rt.registry.register(rec, fx)   # index + save fused: still meta-only
     fx.host.lock_new_chats = True   # lock any chat created from here on, at creation, so the
                                     # spawn's own reads of the new child are counted
-    rec2, err2 = await rt.spawn(fx, agent_name="researcher", task="again", context="", model="", user={"id": "u1"},
-                                parent_chat_id="parent", parent_message_id="a0", snapshot={"model_id": "base"})
+    rec2, err2 = await rt.spawn(fx, T.DelegationRequest(
+        agent_name="researcher", task="again", context="", model="",
+        parent_chat_id="parent", parent_message_id="a0", snapshot={"model_id": "base"},
+    ), {"id": "u1"})
     check("meta-only reads: the extra spawn launched a child", rec2 is not None, err2)
     # The new child was locked at creation, so a blob read of it by the spawn's own code would
     # count; the driver's turn reads it only at settle, after the check below.
