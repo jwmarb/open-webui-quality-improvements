@@ -29,8 +29,8 @@ Blackhole keeps long conversations inside the model's context window using deter
 - No plugin manifest: Open WebUI discovers plugins by file name; `install.py` is the only CLI entry point.
 
 ## COMMANDS
-- `./run_tests.sh` — offline: compileall (plugins, install.py, tests) + pytest + mypy on core and plugins; auto-uses `~/.conda/envs/owui` python, override with `PYTHON=`
-- `cd open_webui_blackhole && pip install -e ".[dev]"` — dev extras: pytest, mypy, pydantic==2.13.4, regex==2026.5.9, sqlalchemy (open_webui_blackhole/pyproject.toml:14-21); requires-python >=3.11
+- `bash run_tests.sh` (mode 644 — invoke with `bash`) — offline: compileall (plugins, install.py, tests) + pytest + mypy on core and plugins; auto-selects `~/.conda/envs/owui/bin/python` when present (it is not on this machine), so set `PYTHON=` explicitly
+- `cd open_webui_blackhole && pip install -e ".[dev]"` — dev extras: pytest, mypy, pydantic==2.13.4, regex==2026.5.9, sqlalchemy (open_webui_blackhole/pyproject.toml:14-21); requires-python >=3.11. **REQUIRED**: without the editable install the suite cannot collect at all (18 `ModuleNotFoundError: open_webui_blackhole.*`)
 - `python -m pytest` (quiet — addopts `-q` per pyproject.toml:27-28)
 - `cd open_webui_blackhole && python -m mypy open_webui_blackhole` and `python -m mypy --config-file pyproject.toml ../filter.py ../tool.py ../action.py ../event.py` (strict, python_version 3.11)
 - Export bundled plugins without uploading: `python install.py --export-dir bundled/` (INSTALL.md:72)

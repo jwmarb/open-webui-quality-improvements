@@ -1,9 +1,12 @@
 """Offline tests for install.py, against an in-process fake Open WebUI.
 
-The fake keeps tools and functions in memory and answers like Open WebUI
+The fake is an in-process adapter at the `api` seam every step function already
+takes: `FakeApi` keeps tools and functions in memory and answers like Open WebUI
 0.12.3 does where it matters to the installer (401 for an unknown function,
-access grants replaced only when sent, toggles that flip). Every request is
-recorded, so the tests assert exact payloads.
+access grants replaced only when sent, toggles that flip). The step functions
+and `main()` are driven in-process against it; one thin subprocess smoke test
+covers the real CLI's argparse and exit codes. Every request is recorded, so
+the tests assert exact payloads.
 
   python -m pytest tests/test_install.py
 """
@@ -36,6 +39,7 @@ spec.loader.exec_module(inst)
 ADMIN_JWT = "jwt.admin.token"
 ADMIN_KEY = "sk-admin"
 USER_KEY = "sk-user"
+FAKE_URL = "http://localhost.fake"
 
 
 def grant(principal_type, principal_id, permission, resource="x"):
@@ -49,6 +53,7 @@ class State:
         self.tools: dict[str, dict] = {}
         self.functions: dict[str, dict] = {}
         self.calls: list[tuple[str, str, object]] = []
+        self.base_urls: list[str] = []
 
     def writes(self):
         return [c for c in self.calls if c[0] != "GET"]
@@ -162,16 +167,102 @@ def make_handler(state: State):
     return Handler
 
 
+class FakeApi(inst.Api):
+    """In-process adapter at the `api` seam: the installer's call surface, no sockets.
+
+    Answers like Open WebUI 0.12.3 where the installer cares, and records every
+    call so the tests can assert exact payloads.
+    """
+
+    def __init__(self, state, base_url=FAKE_URL, token=None, ssl_context=None):
+        super().__init__(base_url, token=token, ssl_context=ssl_context)
+        self.state = state
+        state.base_urls.append(base_url)
+
+    def call(self, method, path, body=None):
+        s = self.state
+        s.calls.append((method, path, copy.deepcopy(body)))
+        token = self.token
+        if path == "/api/v1/auths/signin":
+            if body == {"email": "admin@x", "password": "pw"}:
+                return {"token": ADMIN_JWT, "email": "admin@x", "role": "admin"}
+            raise inst.ApiError(400, method, path, "bad")
+        if path == "/api/v1/auths/signup":
+            return {"token": ADMIN_JWT, "email": body["email"], "role": "admin"}
+        if path == "/api/v1/auths/":
+            if token == ADMIN_JWT:
+                return {"email": "admin@x", "role": "admin"}
+            if token in (ADMIN_KEY, USER_KEY):
+                raise inst.ApiError(403, method, path, "A human session is required.")
+            raise inst.ApiError(401, method, path, "invalid")
+        if token not in (ADMIN_JWT, ADMIN_KEY):
+            raise inst.ApiError(403 if token == USER_KEY else 401, method, path, "forbidden")
+        return self._route(method, path, body)
+
+    def _route(self, method, path, body):
+        s = self.state
+        if path == "/api/v1/users/?page=1":
+            return {"users": []}
+        # tools
+        if path == "/api/v1/tools/create":
+            s.tools[body["id"]] = {**body, "content": stored(body["content"]), "user_id": "u1",
+                                   "access_grants": [grant(g["principal_type"], g["principal_id"],
+                                                           g["permission"], body["id"])
+                                                     for g in body.get("access_grants") or []]}
+            return s.tools[body["id"]]
+        if path.startswith("/api/v1/tools/id/"):
+            tid, _, action = path[len("/api/v1/tools/id/"):].partition("/")
+            if tid not in s.tools:
+                raise inst.ApiError(404 if not action else 401, method, path, "not found")
+            if action == "":
+                return s.tools[tid]
+            if action == "update":
+                tool = s.tools[tid]
+                tool.update({k: body[k] for k in ("name", "meta")}, content=stored(body["content"]))
+                if body.get("access_grants") is not None:
+                    tool["access_grants"] = [grant(g["principal_type"], g["principal_id"], g["permission"],
+                                                   tid) for g in body.get("access_grants")]
+                return tool
+            if action == "delete" and method == "DELETE":
+                del s.tools[tid]
+                return True
+        # functions
+        if path == "/api/v1/functions/create":
+            s.functions[body["id"]] = {**body, "content": stored(body["content"]), "type": "filter",
+                                       "is_active": False, "is_global": False}
+            return s.functions[body["id"]]
+        if path.startswith("/api/v1/functions/id/"):
+            fid, _, action = path[len("/api/v1/functions/id/"):].partition("/")
+            if fid not in s.functions:
+                raise inst.ApiError(401, method, path, "not found")
+            fn = s.functions[fid]
+            if action == "":
+                return fn
+            if action == "update":
+                fn.update({k: body[k] for k in ("name", "meta")}, content=stored(body["content"]))
+                return fn
+            if action == "toggle":
+                fn["is_active"] = not fn["is_active"]
+                return fn
+            if action == "toggle/global":
+                fn["is_global"] = not fn["is_global"]
+                return fn
+            if action == "delete" and method == "DELETE":
+                del s.functions[fid]
+                return True
+        raise inst.ApiError(404, method, path, f"no route {method} {path}")
+
+
 @contextlib.contextmanager
-def fake_server():
+def fake_api():
+    """Drive the step functions and main() in-process: install.Api becomes a FakeApi."""
     state = State()
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    real = inst.Api
+    inst.Api = lambda base_url, token=None, ssl_context=None: FakeApi(state, base_url, token=token, ssl_context=ssl_context)
     try:
-        yield state, f"http://127.0.0.1:{httpd.server_port}"
+        yield state
     finally:
-        httpd.shutdown()
-        httpd.server_close()
+        inst.Api = real
 
 
 @contextlib.contextmanager
@@ -187,8 +278,13 @@ def clean_env():
         os.environ.update(saved)
 
 
-def run(url, *args, source_dir=None) -> tuple[int, str]:
-    """Run install.main in-process, from an empty cwd so no stray .env is read."""
+def run(url: str, *args, source_dir=None) -> tuple[int, str]:
+    """Run install.main in-process, from an empty cwd so no stray .env is read.
+
+    `url` is the --base-url the real CLI gets. The in-process tests pass
+    FAKE_URL (the FakeApi never opens a socket); the TLS block passes a real
+    https:// URL so the full handshake happens over a real connection.
+    """
     argv = ["--base-url", url, *args]
     if source_dir is not None:
         argv += ["--source-dir", str(source_dir)]
@@ -228,8 +324,8 @@ def flat(out: str) -> list[str]:
 
 def test_fresh_install() -> None:
     src = sources()
-    with fake_server() as (state, url):
-        code, out = run(url, "--token", ADMIN_JWT)
+    with fake_api() as state:
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
         assert code == 0, out
         posts = {p: b for m, p, b in state.writes()}
         assert posts.get("/api/v1/tools/create") == {
@@ -260,7 +356,7 @@ def test_fresh_install() -> None:
 
         # second run: nothing written, all unchanged
         before = len(state.writes())
-        code, out = run(url, "--token", ADMIN_JWT)
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
         assert code == 0 and state.writes()[before:] == [], "reinstall: no writes at all"
         unchanged = [l for l in flat(out) if "unchanged" in l]
         assert len(unchanged) == 4, out
@@ -268,15 +364,15 @@ def test_fresh_install() -> None:
 
 
 def test_preserves_admin_edits() -> None:
-    with fake_server() as (state, url):
-        run(url, "--token", ADMIN_JWT)
+    with fake_api() as state:
+        run(FAKE_URL, "--token", ADMIN_JWT)
         fn = state.functions["blackhole_filter"]
         fn["meta"]["manifest"] = {"x": 1}
         state.tools["blackhole_recall"]["access_grants"].append(grant("group", "g2", "write", "blackhole_recall"))
         state.tools["blackhole_recall"]["meta"]["manifest"] = {"y": 2}
 
         before = len(state.writes())
-        code, out = run(url, "--token", ADMIN_JWT)
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
         writes = state.writes()[before:]
         assert code == 0 and writes == [], f"no writes needed: {writes}"
         assert "access_grants" not in json.dumps(writes)
@@ -286,7 +382,7 @@ def test_preserves_admin_edits() -> None:
         state.functions["blackhole_filter"]["is_global"] = False
         state.functions["blackhole_action"]["is_active"] = False
         before = len(state.writes())
-        code, out = run(url, "--token", ADMIN_JWT)
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
         toggles = [p for _, p, _ in state.writes()[before:]]
         assert code == 0
         assert sorted(toggles) == ["/api/v1/functions/id/blackhole_action/toggle",
@@ -296,13 +392,13 @@ def test_preserves_admin_edits() -> None:
         # an admin GLOBALIZED the event: the installer leaves it alone
         state.functions["blackhole_event"]["is_global"] = True
         before = len(state.writes())
-        code, out = run(url, "--token", ADMIN_JWT)
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
         assert code == 0 and state.writes()[before:] == [], "event: admin global toggle is never reverted"
 
 
 def test_partial_and_toggles() -> None:
     # stale function content, inactive filter, event active but not global
-    with fake_server() as (state, url):
+    with fake_api() as state:
         state.functions["blackhole_filter"] = {"id": "blackhole_filter", "name": "Old", "content": "old",
                                                "type": "filter", "meta": {"description": "old"},
                                                "is_active": False, "is_global": True}
@@ -310,7 +406,7 @@ def test_partial_and_toggles() -> None:
                                               "content": stored(sources()["event.py"]),
                                               "type": "filter", "meta": {"description": inst.EVENT_DESCRIPTION},
                                               "is_active": True, "is_global": False}
-        code, out = run(url, "--token", ADMIN_JWT)
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
         writes = state.writes()
         assert code == 0
         updates = {p: b for _, p, b in writes if p.endswith("/update")}
@@ -332,59 +428,59 @@ def test_partial_and_toggles() -> None:
 
 
 def test_scopes_and_prefix() -> None:
-    with fake_server() as (state, url):
-        code, out = run(url, "--token", ADMIN_JWT, "--functions-only")
+    with fake_api() as state:
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, "--functions-only")
         assert code == 0 and not state.tools and len(state.functions) == 3, out
-    with fake_server() as (state, url):
-        code, out = run(url, "--token", ADMIN_JWT, "--tool-only")
+    with fake_api() as state:
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, "--tool-only")
         assert code == 0 and not state.functions and set(state.tools) == {"blackhole_recall"}, out
-    with fake_server() as (state, url):
-        run(url, "--token", ADMIN_JWT, "--id-prefix", "t_")
+    with fake_api() as state:
+        run(FAKE_URL, "--token", ADMIN_JWT, "--id-prefix", "t_")
         assert set(state.functions) == {"t_blackhole_filter", "t_blackhole_action", "t_blackhole_event"}
         assert set(state.tools) == {"t_blackhole_recall"}
     expect_exit(lambda: inst.Ids("Bad-"), "id-prefix")
 
 
 def test_private() -> None:
-    with fake_server() as (state, url):
-        code, out = run(url, "--token", ADMIN_JWT, "--private")
+    with fake_api() as state:
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, "--private")
         assert code == 0, out
         tool = state.tools["blackhole_recall"]
         assert tool["access_grants"] == [], "--private creates the tool without a public grant"
         # update never sends access_grants for a private tool
         before = len(state.writes())
-        code, out = run(url, "--token", ADMIN_JWT, "--private")
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, "--private")
         writes = state.writes()[before:]
         assert code == 0 and writes == [], f"private reinstall: no writes: {writes}"
         # a public run then adds the grant on top of the existing ones
         before = len(state.writes())
-        code, out = run(url, "--token", ADMIN_JWT)
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
         updates = {p: b for _, p, b in state.writes()[before:] if p.endswith("/update")}
         assert code == 0 and set(updates) == {"/api/v1/tools/id/blackhole_recall/update"}, str(set(updates))
         assert updates["/api/v1/tools/id/blackhole_recall/update"]["access_grants"] == [dict(inst.PUBLIC_GRANT)]
 
 
 def test_missing_sources() -> None:
-    with fake_server() as (state, url), tempfile.TemporaryDirectory() as empty:
-        expect_exit(lambda: run(url, "--token", ADMIN_JWT, source_dir=pathlib.Path(empty)),
+    with fake_api() as state, tempfile.TemporaryDirectory() as empty:
+        expect_exit(lambda: run(FAKE_URL, "--token", ADMIN_JWT, source_dir=pathlib.Path(empty)),
                    "does not exist")
         assert state.calls == [], "fails before touching the server"
     # --tool-only only needs tool.py
-    with fake_server() as (state, url), tempfile.TemporaryDirectory() as tmp:
+    with fake_api() as state, tempfile.TemporaryDirectory() as tmp:
         (pathlib.Path(tmp) / "tool.py").write_text((ROOT / "tool.py").read_text(encoding="utf-8"))
-        code, out = run(url, "--token", ADMIN_JWT, "--tool-only", source_dir=pathlib.Path(tmp))
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, "--tool-only", source_dir=pathlib.Path(tmp))
         assert code == 0 and not state.functions, out
 
 
 def test_uninstall() -> None:
-    with fake_server() as (state, url):
-        run(url, "--token", ADMIN_JWT)
+    with fake_api() as state:
+        run(FAKE_URL, "--token", ADMIN_JWT)
         state.tools["other_tool"] = {"id": "other_tool", "name": "x", "content": "", "meta": {},
                                      "access_grants": []}
         state.functions["other_fn"] = {"id": "other_fn", "name": "y", "content": "", "meta": {},
                                        "is_active": True, "is_global": True, "access_grants": []}
         before = len(state.writes())
-        code, out = run(url, "--token", ADMIN_JWT, "--uninstall")
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, "--uninstall")
         writes = state.writes()[before:]
         assert code == 0 and set(state.tools) == {"other_tool"} and set(state.functions) == {"other_fn"}
         assert sorted(p for _, p, _ in writes if p.endswith("/delete")) == sorted([
@@ -395,32 +491,32 @@ def test_uninstall() -> None:
         assert "blackhole_* database tables are not touched" in out, "uninstall says the tables stay"
         # idempotent, missing resources reported absent
         before = len(state.writes())
-        code, out = run(url, "--token", ADMIN_JWT, "--uninstall")
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, "--uninstall")
         assert code == 0 and state.writes()[before:] == [] and out.count("absent") == 4, out
     # uninstall needs no source files
-    with fake_server() as (state, url), tempfile.TemporaryDirectory() as tmp:
-        run(url, "--token", ADMIN_JWT)
-        code, out = run(url, "--token", ADMIN_JWT, "--uninstall", source_dir=pathlib.Path(tmp))
+    with fake_api() as state, tempfile.TemporaryDirectory() as tmp:
+        run(FAKE_URL, "--token", ADMIN_JWT)
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, "--uninstall", source_dir=pathlib.Path(tmp))
         assert code == 0, out
     # scoped uninstall
-    with fake_server() as (state, url):
-        run(url, "--token", ADMIN_JWT)
-        run(url, "--token", ADMIN_JWT, "--uninstall", "--functions-only")
+    with fake_api() as state:
+        run(FAKE_URL, "--token", ADMIN_JWT)
+        run(FAKE_URL, "--token", ADMIN_JWT, "--uninstall", "--functions-only")
         assert not state.functions and state.tools, "scoped uninstall keeps the tool"
 
 
 def test_auth_flows() -> None:
-    with fake_server() as (state, url):
-        code, out = run(url, "--email", "admin@x", "--password", "pw")
+    with fake_api() as state:
+        code, out = run(FAKE_URL, "--email", "admin@x", "--password", "pw")
         assert code == 0 and "Signed in as admin@x" in out, out[:200]
-    with fake_server() as (state, url):
-        code, out = run(url, "--token", ADMIN_KEY, "--functions-only")
+    with fake_api() as state:
+        code, out = run(FAKE_URL, "--token", ADMIN_KEY, "--functions-only")
         assert code == 0 and "an API key" in out, out[:200]
-    with fake_server() as (state, url):
-        expect_exit(lambda: run(url, "--token", USER_KEY), "not an admin")
+    with fake_api() as state:
+        expect_exit(lambda: run(FAKE_URL, "--token", USER_KEY), "not an admin")
         assert state.calls and all(m == "GET" for m, _, _ in state.calls), "admin check precedes any write"
-    with fake_server() as (state, url):
-        expect_exit(lambda: run(url, "--token", "garbage"), "rejected")
+    with fake_api() as state:
+        expect_exit(lambda: run(FAKE_URL, "--token", "garbage"), "rejected")
 
 
 def test_credentials() -> None:
@@ -438,6 +534,7 @@ def test_credentials() -> None:
             assert inst.setting(dotenv, "token") == "from-env"
         assert inst.load_dotenv(pathlib.Path(tmp) / "missing") == {}
 
+    # credential precedence: CLI flags > environment > .env, a token beats email+password
     cli = {"token": "cli-token"}
     env = {"token": "env-token"}
     file = {"token": "file-token", "email": "f@x", "password": "pw"}
@@ -447,11 +544,14 @@ def test_credentials() -> None:
     assert (mode, email, password) == ("password", "a@x", "pw")
     mode, _, email, password = inst.choose_credential({"password": "cli-pw"}, {}, file)
     assert (mode, email, password) == ("password", "f@x", "cli-pw")
+    mode, _, email, password = inst.choose_credential({"password": "cli-pw"}, {}, {"email": "f@x"})
+    assert (mode, email, password) == ("password", "f@x", "cli-pw"), \
+        "--password with only an email in .env still resolves the email"
     assert inst.choose_credential({}, {}, {})[0] is None
 
-    # end to end: a .env in the cwd supplies URL and token; env var overrides it
-    with fake_server() as (state, url), tempfile.TemporaryDirectory() as tmp, clean_env():
-        (pathlib.Path(tmp) / ".env").write_text(f"OPENWEBUI_URL={url}\nJWT=garbage\n", encoding="utf-8")
+    # end to end: a .env in the cwd supplies URL *and* token; the environment beats the token
+    with fake_api() as state, tempfile.TemporaryDirectory() as tmp, clean_env():
+        (pathlib.Path(tmp) / ".env").write_text("OPENWEBUI_URL=http://dotenv-url.example\nJWT=garbage\n", encoding="utf-8")
         cwd = os.getcwd()
         os.chdir(tmp)
         try:
@@ -459,6 +559,8 @@ def test_credentials() -> None:
             with contextlib.redirect_stdout(io.StringIO()):
                 code = inst.main([])
             assert code == 0 and len(state.functions) == 3
+            assert "http://dotenv-url.example" in state.base_urls, \
+                "the base URL came from the cwd .env, not from the http://localhost:8080 default"
         finally:
             os.chdir(cwd)
 
@@ -488,13 +590,31 @@ def test_tls() -> None:
         url = f"https://localhost:{httpd.server_port}"
         try:
             expect_exit(lambda: inst.Api(url).get("/api/v1/auths/"), "--ca-bundle")
-            code, _ = run(url, "--token", ADMIN_JWT, "--ca-bundle", str(cert))
-            assert code == 0 and len(state.functions) == 3
+            code, out = run(url, "--token", ADMIN_JWT, "--ca-bundle", str(cert))
+            assert code == 0 and len(state.functions) == 3, out[-600:]
             code, out = run(url, "--token", ADMIN_JWT, "--insecure")
-            assert code == 0 and "TLS verification is OFF" in out
+            assert code == 0 and "TLS verification is OFF" in out, out[-600:]
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+def test_smoke_subprocess() -> None:
+    """The real CLI, run as a subprocess: argparse and exit codes (no server)."""
+    clean = {k: v for k, v in os.environ.items()
+             if k not in {n for names in inst.ENV_KEYS.values() for n in names}}
+    exe = [sys.executable, str(ROOT / "install.py")]
+    help_res = subprocess.run(exe + ["--help"], env=clean, capture_output=True, text=True)
+    assert help_res.returncode == 0 and "usage" in help_res.stdout.lower(), help_res.stdout[:100]
+    no_cred = subprocess.run(exe + ["--base-url", "http://127.0.0.1:9"], env=clean,
+                             capture_output=True, text=True, cwd=str(ROOT))
+    assert no_cred.returncode == 2 and "usage" in no_cred.stderr, (
+        f"smoke: no credential -> argparse exit 2 (hermetic: a .env credential would change the exit), "
+        f"rc={no_cred.returncode} {no_cred.stderr[:100]}")
+    missing = subprocess.run(exe + ["--token", "x", "--base-url", "http://127.0.0.1:9",
+                                    "--source-dir", "/nonexistent"],
+                             env=clean, capture_output=True, text=True, cwd=str(ROOT))
+    assert missing.returncode != 0, f"missing source dir -> non-zero exit (rc={missing.returncode})"
 
 
 def test_installer_is_stdlib_only() -> None:
@@ -524,8 +644,8 @@ def test_export_dir_writes_bundled_files_offline(tmp_path) -> None:
 
 
 def test_no_bundle_uploads_plain_files() -> None:
-    with fake_server() as (state, url):
-        code, out = run(url, "--token", ADMIN_JWT, "--no-bundle")
+    with fake_api() as state:
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, "--no-bundle")
         assert code == 0, out
         assert state.tools["blackhole_recall"]["content"] == stored((ROOT / "tool.py").read_text(encoding="utf-8"))
         assert "pip-installed" in out

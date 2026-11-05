@@ -20,6 +20,10 @@ An older install may have created an `inline-visualizer` model preset; pass
 --remove-preset to delete it.
 Only Python's standard library is used.
 """
+# Vendored copy (ADR-0001): the credential-resolution / HTTP-client / TLS plumbing
+# block below is one of four copies; the canonical one is
+# open-webui-subagents/install.py. Port a fix across all four; do not patch one file
+# in isolation.
 
 from __future__ import annotations
 
@@ -132,8 +136,9 @@ def choose_credential(cli: dict, env: dict, dotenv: dict) -> tuple[str | None, s
             continue
         if mode == "token":
             return "token", value, None, None
+        email = value or cli.get("email") or env.get("email") or dotenv.get("email")
         password = (cli.get("password") or env.get("password") or dotenv.get("password"))
-        return "password", None, value, password
+        return "password", None, email, password
     return None, None, None, None
 
 

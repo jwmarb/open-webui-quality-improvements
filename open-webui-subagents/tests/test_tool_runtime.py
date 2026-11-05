@@ -15,18 +15,21 @@ import pathlib
 import re
 import sys
 import time
-import uuid
-import contextlib
 import contextlib
 import shutil
 import subprocess
 import tempfile
 import types
+from fx_host import Chat, Host, install, uninstall
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("subagents_tool_rt", ROOT / "tool.py")
 T = importlib.util.module_from_spec(spec)
+# The only module-table write in this file, and it registers the module under test in
+# its own name (load-bearing for dataclass pickling) — it stands nothing up. The host
+# stand-ins live in fx_host.py, which owns install()/uninstall() for them; the gate on
+# this file is that no open_webui.* or sqlalchemy.* name is substituted from here.
 sys.modules["subagents_tool_rt"] = T
 spec.loader.exec_module(T)
 
@@ -49,210 +52,58 @@ def agent_model(name, callable_by=None, fallbacks=None, prompt=None):
                      "subagent": {"enabled": True, "callable_by": callable_by or [], "fallback_models": fallbacks or []}}}
 
 
-class Chat:
-    """Stand-in for a ChatModel. `lock_blob` makes any read of `.chat` observable, so a
-    scenario can prove the path it exercises stayed meta-only."""
-
-    def __init__(self, id, user_id, meta=None, chat=None):
-        self.id, self.user_id, self.meta = id, user_id, meta or {}
-        self._chat = chat if chat is not None else {"history": {"messages": {}}}
-        self.lock_blob = False
-        self.blob_reads = 0
-
-    @property
-    def chat(self):
-        if self.lock_blob:
-            self.blob_reads += 1
-        return self._chat
-
-    @chat.setter
-    def chat(self, value):
-        self._chat = value
-
-
-
 class FakeEffects:
-    """Implements the OpenWebUIEffects surface over dicts. `script(rec, model_id, prompt_messages)` returns
-    either a dict(text=, error=, finish_reason=) or an awaitable producing one."""
+    """The ``fx`` seam. Only ``run_turn`` (the model) and the host-state scripts
+    ``is_active`` / ``wake_parent`` live here; the shipping write half
+    (``create_child_chat``, ``append_turn``, ``retarget_turn``, ``post_parent_briefing``,
+    ``start_task``, ``stop_child``) and the read half are the real ``OpenWebUIEffects``
+    methods, driven over an injected host stand-in (``fx_host.Host``) so they execute
+    offline. The host owns the state the scenarios assert on (chats, tasks, stops,
+    briefings, read counters)."""
 
     def __init__(self, script, models=None):
         self.script = script
-        self.models = models if models is not None else [
+        self.host = Host()
+        install(self.host)
+        self.host.add_user("u1")
+        self.host.add_user("mallory")
+        self.host.set_models(lambda: models if models is not None else [
             agent_model("researcher"), agent_model("worker"), agent_model("reviewer", ["worker"]),
-            agent_model("healthcheck")]
-        self.chats: dict[str, Chat] = {}
-        self.active: set[str] = set()
+            agent_model("healthcheck")])
+        # the real load_agents caches agents process-wide; clear it so this scenario's
+        # models (e.g. a fallback chain) are read fresh, as the old always-fresh fake did
+        cache = T.agent_cache_state()
+        cache["agents"], cache["at"] = None, 0.0
+        self._fx = T.OpenWebUIEffects(self.host.request)
         self.calls: list[dict] = []
-        self.briefings: list[dict] = []
         self.wakes: list[str] = []
-        self.stopped: list[str] = []
-        self.tasks: dict[str, asyncio.Task] = {}
-        self.embeds: dict[tuple, list] = {}
-        self.ci_engine = ""
-        # Read accounting: the whole point of the meta-only/cheap reads is which of these
-        # methods a scenario is allowed to touch, so the counters are assertions' inputs.
-        self.get_chat_calls = 0                 # FULL chat reads (blob)
-        self.chat_meta_calls = 0                # one-chat meta reads
-        self.chat_metas_calls = 0               # batched meta reads
-        self.chat_metas_chunks: list[list[str]] = []
-        self.side_table_reads = 0               # chat_message side-table reads
-        self.child_messages_calls = 0           # full-chat (blob) transcript reads
-        self.no_side_table: set[str] = set()    # chats the side table does not know (forks/older)
-        self.no_side_table: set[str] = set()    # chats the side table does not know (forks/older)
+        self.fail_wake = 0
+        self.child_messages_calls = 0
 
-    async def code_interpreter_engine(self):
-        return self.ci_engine
-
-    async def message_embeds(self, chat_id, message_id):
-        return list(self.embeds.get((chat_id, message_id), []))
-
-    # parent chat setup
-    def add_parent(self, chat_id="parent", user_id="u1"):
-        self.chats[chat_id] = Chat(chat_id, user_id, chat={"models": ["base"], "history": {"currentId": "a0", "messages": {
-            "q0": {"id": "q0", "parentId": None, "childrenIds": ["a0"], "role": "user", "content": "hi"},
-            "a0": {"id": "a0", "parentId": "q0", "childrenIds": [], "role": "assistant", "content": "ok", "done": True, "model": "base"}}}})
-
-    async def load_agents(self, *, force=False):
-        self.agent_reads = getattr(self, "agent_reads", 0) + 1
-        return [a for a in (T.parse_agent_definition(m) for m in self.models) if a]
-
-    async def get_chat(self, chat_id):
-        self.get_chat_calls += 1
-        return self.chats.get(chat_id)
-
-    # --- meta-only reads (mirror of OpenWebUIEffects.chat_meta / chat_metas) ----
-    async def chat_meta(self, chat_id):
-        self.chat_meta_calls += 1
-        c = self.chats.get(chat_id)
-        return None if c is None else (c.user_id, copy.deepcopy(c.meta))
-
-    async def chat_metas(self, chat_ids):
-        self.chat_metas_calls += 1
-        self.chat_metas_chunks.append(list(chat_ids))
-        return {i: (self.chats[i].user_id, copy.deepcopy(self.chats[i].meta))
-                for i in chat_ids if i in self.chats}
-
-    # --- cheap transcript reads (mirror of recent_assistant_texts / recent_transcript) --
-    def _side_table(self, chat_id):
-        """Messages of the current branch in creation order, as the chat_message table has them."""
-        if chat_id in self.no_side_table:
-            return []
-        c = self.chats.get(chat_id)
-        if c is None:
-            return []
-        hist = c.chat["history"]
-        return self._list(chat_id, hist["currentId"])
-
-    async def recent_assistant_texts(self, chat_id, limit):
-        self.side_table_reads += 1
-        msgs = [m for m in self._side_table(chat_id) if m.get("role") == "assistant"]
-        return [T.visible_text_of(m) for m in msgs[-max(1, int(limit)):]]
-
-    async def recent_transcript(self, chat_id, limit):
-        self.side_table_reads += 1
-        return [m for m in self._side_table(chat_id)
-                if m.get("role") in ("user", "assistant")][-max(1, int(limit)):]
-
-    async def update_chat_meta(self, chat_id, mutate):
-        c = self.chats.get(chat_id)
-        if c is None:
-            return False
-        # Meta-only write: locking the blob makes any blob read observable to a test.
-        c.lock_blob = True
-        try:
-            meta = copy.deepcopy(c.meta)
-            mutate(meta)
-            c.meta = meta
-        finally:
-            c.lock_blob = False
-        return True
-
-
-    def _msgs(self, chat_id):
-        return self.chats[chat_id].chat["history"]["messages"]
-
-    async def create_child_chat(self, rec, prompt, model_id):
-        um, am = str(uuid.uuid4()), str(uuid.uuid4())
-        self.chats[rec.child_chat_id] = Chat(rec.child_chat_id, rec.owner_user_id,
-                                             meta={"internal": True, "type": "subagent", "parent_chat_id": rec.parent_chat_id,
-                                                   "subagent_run": rec.to_json()},
-                                             chat={"history": {"currentId": am, "messages": {
-                                                 um: {"id": um, "parentId": None, "childrenIds": [am], "role": "user", "content": prompt},
-                                                 am: {"id": am, "parentId": um, "childrenIds": [], "role": "assistant", "content": "", "done": False}}}})
-        return um, am
-
-    async def append_turn(self, child_chat_id, prompt, model_id):
-        msgs = self._msgs(child_chat_id)
-        hist = self.chats[child_chat_id].chat["history"]
-        um, am = str(uuid.uuid4()), str(uuid.uuid4())
-        leaf = hist["currentId"]
-        msgs[leaf]["childrenIds"].append(um)
-        msgs[um] = {"id": um, "parentId": leaf, "childrenIds": [am], "role": "user", "content": prompt}
-        msgs[am] = {"id": am, "parentId": um, "childrenIds": [], "role": "assistant", "content": "", "done": False}
-        hist["currentId"] = am
-        return um, am, self._list(child_chat_id, um)
-
-    def _list(self, chat_id, leaf):
-        msgs, out = self._msgs(chat_id), []
-        while leaf:
-            out.append(msgs[leaf])
-            leaf = msgs[leaf]["parentId"]
-        return list(reversed(out))
-
-    async def retarget_turn(self, child_chat_id, assistant_id, model_id):
-        self._msgs(child_chat_id)[assistant_id].update({"content": "", "error": None, "done": False})
-
-    async def run_turn(self, rec, model_id, um, am, messages, tool_ids, skill_ids, filter_ids, max_iterations, system_prompt="", features=None, default_terminal=""):
-        self.calls.append({"features": dict(features or {}), "run": rec.run_id, "model": model_id, "tool_ids": tool_ids, "skill_ids": skill_ids,
-                           "filter_ids": filter_ids, "prompt": messages[-1]["content"], "n_messages": len(messages), "system": system_prompt,
+    # --- the genuine scripts -----------------------------------------
+    async def run_turn(self, rec, model_id, um, am, messages, tool_ids, skill_ids, filter_ids,
+                       max_iterations, system_prompt="", features=None, default_terminal=""):
+        self.calls.append({"features": dict(features or {}), "run": rec.run_id, "model": model_id,
+                           "tool_ids": tool_ids, "skill_ids": skill_ids, "filter_ids": filter_ids,
+                           "prompt": messages[-1]["content"], "n_messages": len(messages), "system": system_prompt,
                            "default_terminal": default_terminal, "terminal_id": rec.terminal_id})
-        self.active.add(rec.child_chat_id)
+        self.host.active.add(rec.child_chat_id)
         try:
             out = self.script(rec, model_id, messages)
             if asyncio.iscoroutine(out):
                 out = await out
         finally:
-            self.active.discard(rec.child_chat_id)
+            self.host.active.discard(rec.child_chat_id)
         out = {"text": "", "error": None, "finish_reason": "stop", **out}
         self._msgs(rec.child_chat_id)[am].update({"content": out["text"], "done": True, "error": out["error"]})
+        # dual-write the completion to the chat_message side table, as Open WebUI's
+        # CHAT_COMPLETION_HANDLER does — so the cheap transcript reads serve the writes,
+        # not a view of the blob
+        self.host._record_side(rec.child_chat_id, am, {"role": "assistant", "content": out["text"], "error": out["error"]})
         return out
 
-    async def child_messages(self, child_chat_id):
-        self.child_messages_calls += 1
-        hist = self.chats[child_chat_id].chat["history"]
-        return self._list(child_chat_id, hist["currentId"])
-
-    async def start_task(self, child_chat_id, coro):
-        t = asyncio.ensure_future(coro)
-        self.tasks[child_chat_id] = t
-        return t
-
-    async def stop_child(self, child_chat_id):
-        self.stopped.append(child_chat_id)
-        t = self.tasks.get(child_chat_id)
-        if t and not t.done():
-            t.cancel()
-            try:
-                await t
-            except BaseException:
-                pass
-
-    async def running_child_chats(self):
-        return [c for c in self.chats.values() if (c.meta or {}).get("type") == "subagent"
-                and ((c.meta or {}).get("subagent_run") or {}).get("status") == "running"]
-
     async def is_active(self, chat_id):
-        return chat_id in self.active
-
-    fail_post = 0
-    fail_wake = 0
-
-    async def post_parent_briefing(self, owner, parent_chat_id, content, run_ids, child_ids, model_id):
-        if self.fail_post:
-            self.fail_post -= 1
-            raise RuntimeError("db down")
-        self.briefings.append({"parent": parent_chat_id, "content": content, "run_ids": list(run_ids)})
-        return False
+        return chat_id in self.host.active
 
     async def wake_parent(self, owner, parent_chat_id, snapshot):
         self.wakes.append(parent_chat_id)
@@ -260,7 +111,85 @@ class FakeEffects:
             self.fail_wake -= 1
             raise RuntimeError("model gone")
 
+    # --- test helpers ------------------------------------------------
+    def add_parent(self, chat_id="parent", user_id="u1"):
+        self.host.add_chat(chat_id, user_id, chat={"models": ["base"], "history": {"currentId": "a0", "messages": {
+            "q0": {"id": "q0", "parentId": None, "childrenIds": ["a0"], "role": "user", "content": "hi"},
+            "a0": {"id": "a0", "parentId": "q0", "childrenIds": [], "role": "assistant", "content": "ok", "done": True, "model": "base"}}}})
 
+    def _msgs(self, chat_id):
+        return self.host.chats[chat_id].chat["history"]["messages"]
+
+    async def child_messages(self, child_chat_id):
+        # counter only: the read itself is the real OpenWebUIEffects method
+        self.child_messages_calls += 1
+        return await self._fx.child_messages(child_chat_id)
+
+    def __getattr__(self, name):
+        return getattr(self._fx, name)
+
+    # --- state the scenarios assert on (host-backed) -----------------
+    @property
+    def chats(self):
+        return self.host.chats
+
+    @property
+    def active(self):
+        return self.host.active
+
+    @property
+    def tasks(self):
+        return self.host.tasks
+
+    @property
+    def stopped(self):
+        return self.host.stopped
+
+    @property
+    def embeds(self):
+        return self.host.embeds
+
+    @property
+    def no_side_table(self):
+        return self.host.no_side_table
+
+    @property
+    def get_chat_calls(self):
+        return self.host.get_chat_calls
+
+    @property
+    def chat_meta_calls(self):
+        return self.host.chat_meta_calls
+
+    @property
+    def chat_metas_calls(self):
+        return self.host.chat_metas_calls
+
+    @property
+    def chat_metas_chunks(self):
+        return self.host.chat_metas_chunks
+
+    @property
+    def side_table_reads(self):
+        return self.host.side_table_reads
+
+    @property
+    def fail_post(self):
+        return self.host.fail_post
+
+    @fail_post.setter
+    def fail_post(self, value):
+        self.host.fail_post = value
+
+    @property
+    def briefings(self):
+        out = []
+        for chat_id, _mid, data in self.host.message_upserts:
+            meta = data.get("meta") or {}
+            if meta.get("type") == "subagent" and data.get("role") == "user":
+                run_ids = [meta["delegation_id"]] if "delegation_id" in meta else list(meta.get("delegation_ids", []))
+                out.append({"parent": chat_id, "content": data.get("content", ""), "run_ids": run_ids})
+        return out
 def fresh(script, **kw):
     rt = T.Runtime()
     rt.limits = T.Limits(liveness_seconds=3600, stall_seconds=3600)
@@ -1115,62 +1044,20 @@ async def scenario_terminal_healthcheck_inherits():
 
 
 async def scenario_open_webui_effects_terminal_form():
-    import sys
-    import types
-
+    """The real run_turn + _terminal_usable, driven over the host stand-in — the "core
+    missing" faking no longer needs per-scenario module surgery."""
     calls = []
 
     async def handler(req, form, user=None):
         calls.append(form)
 
-    request = types.SimpleNamespace(app=types.SimpleNamespace(
-        state=types.SimpleNamespace(CHAT_COMPLETION_HANDLER=handler)))
-
-    flags = {"internal": None}
-
-    async def build_request(req, user_id, internal=False):
-        flags["internal"] = internal
-        return types.SimpleNamespace(state=types.SimpleNamespace(max_tool_call_iterations=0, chat_context=None))
-
-    async def get_message(chat_id, assistant_id):
-        return {"content": "<result>done</result>", "done": True, "error": None}
-
-    owner = types.SimpleNamespace(id="u1", role="user")
-
-    async def get_user(user_id):
-        return owner
-
-    async def get_groups(user_id, include_inherited=False):
-        return []
-
-    async def has_access(u, connection, group_ids=None):
-        return connection.get("_accessible", True)
-
-    def ctx_available(connection, context):
-        return connection.get("_ctx", True)
-
-    conn = {"ids": [], "raise": False}
-
-    async def config_get(key, default=None):
-        if conn["raise"]:
-            raise RuntimeError("config down")
-        return conn["ids"]
-
-    stubs = {}
-    for name in ["open_webui", "open_webui.models", "open_webui.models.chats", "open_webui.models.users",
-                 "open_webui.models.config", "open_webui.models.groups", "open_webui.utils",
-                 "open_webui.utils.subagents", "open_webui.utils.access_control", "open_webui.utils.terminals"]:
-        stubs[name] = sys.modules.get(name)
-        if name not in sys.modules:
-            sys.modules[name] = types.ModuleType(name)
-    sys.modules["open_webui.models.chats"].Chats = types.SimpleNamespace(
-        get_message_by_id_and_message_id=get_message)
-    sys.modules["open_webui.models.users"].Users = types.SimpleNamespace(get_user_by_id=get_user)
-    sys.modules["open_webui.models.config"].Config = types.SimpleNamespace(get=config_get)
-    sys.modules["open_webui.models.groups"].Groups = types.SimpleNamespace(get_groups_by_member_id=get_groups)
-    sys.modules["open_webui.utils.subagents"]._build_request = build_request
-    sys.modules["open_webui.utils.access_control"].has_connection_access = has_access
-    sys.modules["open_webui.utils.terminals"].terminal_context_available = ctx_available
+    host = Host()
+    install(host)
+    host.add_user("u1")
+    host.request.app.state.CHAT_COMPLETION_HANDLER = handler
+    host.add_chat("c", "u1", chat={"history": {"currentId": "am", "messages": {
+        "am": {"id": "am", "parentId": None, "childrenIds": [], "role": "assistant",
+               "content": "<result>done</result>", "done": True, "error": None}}}})
 
     def mkrec(terminal_id):
         return T.RunRecord(run_id="sub-0123", agent="researcher", model_id="subagent-researcher", task="t",
@@ -1182,282 +1069,360 @@ async def scenario_open_webui_effects_terminal_form():
         d.update(overrides)
         return d
 
-    try:
-        fx = T.OpenWebUIEffects(request)
-        msgs = [{"role": "user", "content": "hi"}]
+    fx = T.OpenWebUIEffects(host.request)
+    msgs = [{"role": "user", "content": "hi"}]
 
-        async def turn(terminal_id, default_terminal=""):
-            calls.clear()
-            await fx.run_turn(mkrec(terminal_id), "subagent-researcher", "um", "am", msgs,
-                              ["subagents"], [], [], 10, default_terminal=default_terminal)
-            return calls[0]
+    async def turn(terminal_id, default_terminal=""):
+        calls.clear()
+        await fx.run_turn(mkrec(terminal_id), "subagent-researcher", "um", "am", msgs,
+                          ["subagents"], [], [], 10, default_terminal=default_terminal)
+        return calls[0]
 
-        conn["ids"] = [usable("terminal-parent"), usable("terminal-default")]
-        check("effects form: inherited terminal wins over the default",
-              (await turn("terminal-parent", "terminal-default")).get("terminal_id") == "terminal-parent")
+    host.config["terminal_server.connections"] = [usable("terminal-parent"), usable("terminal-default")]
+    check("effects form: inherited terminal wins over the default",
+          (await turn("terminal-parent", "terminal-default")).get("terminal_id") == "terminal-parent")
 
-        check("effects form: falls back to the configured default",
-              (await turn(None, "terminal-default")).get("terminal_id") == "terminal-default")
+    check("effects form: falls back to the configured default",
+          (await turn(None, "terminal-default")).get("terminal_id") == "terminal-default")
 
-        check("effects form: no sources -> no terminal_id key", "terminal_id" not in await turn(None))
+    check("effects form: no sources -> no terminal_id key", "terminal_id" not in await turn(None))
 
-        conn["ids"] = [usable("terminal-default")]
-        check("effects form: stale inherited id falls back to the usable default",
-              (await turn("terminal-parent", "terminal-default")).get("terminal_id") == "terminal-default")
-        check("effects form: stale inherited id with no default is omitted", "terminal_id" not in await turn("terminal-parent"))
+    host.config["terminal_server.connections"] = [usable("terminal-default")]
+    check("effects form: stale inherited id falls back to the usable default",
+          (await turn("terminal-parent", "terminal-default")).get("terminal_id") == "terminal-default")
+    check("effects form: stale inherited id with no default is omitted", "terminal_id" not in await turn("terminal-parent"))
 
-        conn["ids"] = [usable("terminal-parent", enabled=False)]
-        check("effects form: disabled connection is omitted", "terminal_id" not in await turn("terminal-parent"))
+    host.config["terminal_server.connections"] = [usable("terminal-parent", enabled=False)]
+    check("effects form: disabled connection is omitted", "terminal_id" not in await turn("terminal-parent"))
 
-        conn["ids"] = [usable("terminal-parent", _accessible=False)]
-        check("effects form: access-restricted connection is omitted", "terminal_id" not in await turn("terminal-parent"))
+    host.config["terminal_server.connections"] = [usable("terminal-parent", _accessible=False)]
+    check("effects form: access-restricted connection is omitted", "terminal_id" not in await turn("terminal-parent"))
 
-        conn["ids"] = [usable("terminal-parent", _ctx=False)]
-        check("effects form: not-exposed-for-chat connection is omitted", "terminal_id" not in await turn("terminal-parent"))
+    host.config["terminal_server.connections"] = [usable("terminal-parent", _ctx=False)]
+    check("effects form: not-exposed-for-chat connection is omitted", "terminal_id" not in await turn("terminal-parent"))
 
-        conn["ids"] = ["garbage", None, usable("terminal-default")]
-        check("effects form: non-dict entries ignored, valid default still attached",
-              (await turn(None, "terminal-default")).get("terminal_id") == "terminal-default")
+    host.config["terminal_server.connections"] = ["garbage", None, usable("terminal-default")]
+    check("effects form: non-dict entries ignored, valid default still attached",
+          (await turn(None, "terminal-default")).get("terminal_id") == "terminal-default")
 
-        check("effects form: whitespace-only inherited id falls through to the default",
-              (await turn("  ", "terminal-default")).get("terminal_id") == "terminal-default")
+    check("effects form: whitespace-only inherited id falls through to the default",
+          (await turn("  ", "terminal-default")).get("terminal_id") == "terminal-default")
 
-        conn["ids"] = [usable("terminal-default")]
-        conn["raise"] = True
-        check("effects form: config failure degrades to no terminal", "terminal_id" not in await turn(None, "terminal-default"))
-        conn["raise"] = False
+    host.config["terminal_server.connections"] = [usable("terminal-default")]
+    host.config_raise = True
+    check("effects form: config failure degrades to no terminal", "terminal_id" not in await turn(None, "terminal-default"))
+    host.config_raise = False
 
-        check("effects form: request is built internal", flags["internal"] is True)
-    finally:
-        for name, old in stubs.items():
-            if old is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = old
-
-
-
-# --- the cheap read/write paths, against the production Effects code ---------
-# tool.py imports sqlalchemy and the open_webui models lazily inside each method, so the
-# statements can be inspected without a database: these fakes record WHICH COLUMNS the
-# production code asks for. That is the whole performance fix, and an accidental
-# `select(Chat)` or `.values(chat=...)` is exactly the regression worth failing on.
-
-class _Node:
-    """Stand-in for a SQLAlchemy column expression; records the chain it went through."""
-
-    def __init__(self, text):
-        self.text = text
-
-    def __getitem__(self, key):
-        return _Node(f"{self.text}[{key!r}]")
-
-    def __eq__(self, other):
-        return _Node(f"{self.text} == {other!r}")
-
-    def __hash__(self):
-        return hash(self.text)
-
-    def in_(self, values):
-        return _Node(f"{self.text}.in_({list(values)!r})")
-
-    def desc(self):
-        return _Node(f"{self.text}.desc()")
-
-    def as_boolean(self):
-        return _Node(f"{self.text}.as_boolean()")
-
-    def as_string(self):
-        return _Node(f"{self.text}.as_string()")
-
-    def is_(self, value):
-        return _Node(f"{self.text}.is_({value!r})")
-
-    def __repr__(self):
-        return self.text
-
-
-class _Table:
-    def __init__(self, name):
-        self.name = name
-
-    def __getattr__(self, item):
-        return _Node(f"{self.name}.{item}")
-
-
-class _Stmt:
-    def __init__(self, kind, parts):
-        self.kind, self.parts = kind, list(parts)
-        self.notes, self.set_values = [], {}
-
-    def where(self, *a):
-        self.notes.append("where:" + ",".join(repr(x) for x in a))
-        return self
-
-    def filter(self, *a):
-        return self.where(*a)
-
-    def order_by(self, *a):
-        self.notes.append("order_by:" + ",".join(repr(x) for x in a))
-        return self
-
-    def limit(self, n):
-        self.notes.append(f"limit:{n}")
-        return self
-
-    def with_for_update(self):
-        self.notes.append("for_update")
-        return self
-
-    def values(self, **kw):
-        self.set_values.update(kw)
-        return self
-
-    def describe(self):
-        cols = ",".join(p.text if isinstance(p, _Node) else getattr(p, "name", str(p)) for p in self.parts)
-        return f"{self.kind}[{cols}] " + " ".join(self.notes)
-
-
-class _Result:
-    def __init__(self, rows):
-        self.rows = rows
-
-    def first(self):
-        return self.rows[0] if self.rows else None
-
-    def one_or_none(self):
-        return self.rows[0] if self.rows else None
-
-    def all(self):
-        return list(self.rows)
-
-
-class FakeSession:
-    def __init__(self, results=None):
-        self.results = list(results or [])
-        self.statements, self.stmt_objects, self.commits = [], [], 0
-
-    async def execute(self, stmt):
-        self.statements.append(stmt.describe())
-        self.stmt_objects.append(stmt)
-        return _Result(self.results.pop(0) if (self.results and stmt.kind == "select") else [])
-
-    async def commit(self):
-        self.commits += 1
+    check("effects form: request is built internal", host.build_request_internal is True)
 
 
 @contextlib.contextmanager
-def fake_db(session):
-    """Shadow sqlalchemy + the two open_webui model modules Effects imports from."""
-    saved = {}
-    mods = {"open_webui": None, "open_webui.internal": None, "open_webui.internal.db": None,
-            "open_webui.models": None, "open_webui.models.chats": None,
-            "open_webui.models.chat_messages": None, "sqlalchemy": None}
-    for name in mods:
-        saved[name] = sys.modules.get(name)
-        sys.modules[name] = types.ModuleType(name)
-
-    def select(*cols):
-        return _Stmt("select", cols)
-
-    def update(entity):
-        return _Stmt("update", [entity])
-    sys.modules["sqlalchemy"].select = select
-    sys.modules["sqlalchemy"].update = update
-
-    @contextlib.asynccontextmanager
-    async def get_async_db_context(db=None):
-        yield session
-
-    sys.modules["open_webui.internal.db"].get_async_db_context = get_async_db_context
-    sys.modules["open_webui.models.chats"].Chat = _Table("chat")
-    sys.modules["open_webui.models.chats"].Chats = types.SimpleNamespace(
-        get_chat_by_id=lambda cid: None)  # a blob read here would be a bug, and this makes it loud
-    sys.modules["open_webui.models.chat_messages"].ChatMessage = _Table("chat_message")
+def db_host():
+    """An installed host stand-in for the meta-only read/write effects. The real
+    ``OpenWebUIEffects`` runs over it, and every executed statement is recorded on
+    ``host.statements`` so a scenario can assert the column projection directly
+    (which columns, on which table, with which predicate/lock) instead of parsing
+    SQL text. Uninstalls on exit, restoring the real modules."""
+    host = Host()
+    install(host)
     try:
-        yield
+        yield host
     finally:
-        for name, old in saved.items():
-            if old is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = old
+        uninstall()
 
 
-def db_effects():
-    return T.OpenWebUIEffects(types.SimpleNamespace(app=types.SimpleNamespace(state=types.SimpleNamespace(redis=None))))
+def _where(st, col, op, value):
+    """True if the recorded statement carries a column predicate ``col <op> value``."""
+    return any(getattr(p, "col", None) == col and p.op == op and p.value == value for p in st.predicates)
+
+
+def _where_meta(st, path, op, value):
+    """True if the recorded statement carries a meta predicate ``meta[path] <op> value``."""
+    return any(getattr(p, "path", None) == path and p.op == op and p.value == value for p in st.predicates)
+
+
+def _where_in(st, col, values):
+    """True if the recorded statement carries ``col.in_(...)`` whose values match ``values``
+    (compared as lists, so a tuple-vs-list change in the query is not a failure)."""
+    return any(getattr(p, "col", None) == col and p.op == "in" and list(p.value) == list(values)
+               for p in st.predicates)
+
+
+def _spec_state(name):
+    """Classify a module name via find_spec: 'standin' for a bare fx_host stand-in in the
+    module table (no __spec__), 'absent' when not importable, 'real'/'namespace' for a
+    genuine installed package. find_spec consults the module table first — that is what
+    makes a stand-in detectable — and a real package is classified by its spec."""
+    try:
+        spec = importlib.util.find_spec(name)
+    except ValueError:              # a bare stand-in in the module table: __spec__ is None
+        return "standin"
+    except ModuleNotFoundError:     # a missing (parent) package
+        return "absent"
+    except Exception:               # a genuine package whose import machinery raised
+        return "real"
+    if spec is None:
+        return "absent"
+    return "real" if spec.origin else "namespace"
 
 
 async def scenario_effects_meta_only_reads():
-    fx = db_effects()
-    session = FakeSession([[("c1", "u1", {"subagent_runs": {"sub-0001": {"chat": "c1"}}})]])
-    with fake_db(session):
+    with db_host() as host:
+        host.lock_new_chats = True   # every chat's blob is locked: any .chat read is counted (active guard)
+        for i in range(1200):
+            host.add_chat(f"c{i}", "u1", meta={})
+        host.add_chat("c1", "u1", meta={"subagent_runs": {"sub-0001": {"chat": "c1"}}})
+        # two assistant side-table rows for c1; the newer one carries an output block
+        host._record_side("c1", "old", {"role": "assistant", "content": "<result>the answer</result>", "error": None})
+        host._record_side("c1", "new", {"role": "assistant", "content": "earlier",
+                                        "output": [{"type": "message", "content": [{"type": "output_text", "text": "newest"}]}],
+                                        "error": None})
+        host.add_chat("run-1", "u1", meta={"internal": True, "type": "subagent", "subagent_run": {"status": "running"}})
+        fx = T.OpenWebUIEffects(host.request)
+
         one = await fx.chat_meta("c1")
+        st = host.statements[-1]
         check("effects chat_meta: one chat, id/user_id/meta only",
               one == ("u1", {"subagent_runs": {"sub-0001": {"chat": "c1"}}})
-              and session.statements == ["select[chat.id,chat.user_id,chat.meta] where:chat.id == 'c1'"],
-              session.statements)
+              and len(host.statements) == 1 and st.kind == "select"
+              and st.columns == ["id", "user_id", "meta"] and st.table == "chat" and not st.for_update
+              and len(st.predicates) == 1 and _where(st, "id", "eq", "c1")
+              and st._limit is None and st.order_by_cols == [],
+              ([s.columns for s in host.statements], one))
 
-        session.results = [[(f"c{i}", "u1", {}) for i in range(1200)]]
         many = await fx.chat_metas([f"c{i}" for i in range(1200)] + ["c0"])   # deduped
-        checks = [s for s in session.statements[1:]]
+        metas = host.statements[1:]
+        chunk_sizes = [len(p.value) for s in metas for p in s.predicates
+                       if getattr(p, "col", None) == "id" and p.op == "in"]
         check("effects chat_metas: one statement per 500 ids, still no blob column",
-              len(checks) == 3 and len(many) == 1200
-              and all(s.startswith("select[chat.id,chat.user_id,chat.meta] where:chat.id.in_(") for s in checks),
-              (len(checks), checks[0]))
+              len(metas) == 3 and len(many) == 1200 and chunk_sizes == [500, 500, 200]
+              and all(s.table == "chat" and s.columns == ["id", "user_id", "meta"] and not s.for_update for s in metas),
+              (len(metas), chunk_sizes, [s.columns for s in metas]))
 
         # The DB hands rows newest-first (order_by created_at desc), as the production query does.
-        session.results = [[("earlier", [{"type": "message", "content": [{"type": "output_text", "text": "newest"}]}],
-                             None, "assistant", 2),
-                            ("<result>the answer</result>", None, None, "assistant", 1)]]
         texts = await fx.recent_assistant_texts("c1", 12)
-        stmt = session.statements[-1]
+        st = host.statements[-1]
         check("effects recent_assistant_texts: side table, role filter, desc + limit",
-              stmt.startswith("select[chat_message.content,chat_message.output,chat_message.error,"
-                              "chat_message.role,chat_message.created_at] ")
-              and "chat_message.chat_id == 'c1'" in stmt and "chat_message.role.in_(['assistant'])" in stmt
-              and "order_by:chat_message.created_at.desc()" in stmt and "limit:12" in stmt, stmt)
+              st.table == "chat_message"
+              and st.columns == ["content", "output", "error", "role", "created_at"]
+              and _where(st, "chat_id", "eq", "c1") and _where_in(st, "role", ["assistant"])
+              and st.order_by_cols == [("created_at", True)] and st._limit == 12,
+              [s.columns for s in host.statements[-1:]])
         check("effects recent_assistant_texts: rows come back OLDEST first, visible text only",
               texts == ["<result>the answer</result>", "newest"], texts)
-        session.results = [[("c1", "u1", {"subagent_run": {"status": "running"}})]]
+
         rows = await fx.running_child_chats()
-        check("effects running_child_chats: id/user_id/meta rows, no ChatModel of the blob",
-              session.statements[-1].startswith("select[chat.id,chat.user_id,chat.meta] ")
-              and "for_update" not in session.statements[-1]
-              and len(rows) == 1 and rows[0].id == "c1" and rows[0].user_id == "u1"
-              and rows[0].meta["subagent_run"]["status"] == "running",
-              (session.statements[-1], rows))
+        st = host.statements[-1]
+        # The last read check also carries the scenario-wide ACTIVE guard: every blob was locked
+        # at creation, so any whole-chat read on these four paths would show up as a blob read.
+        check("effects running_child_chats: id/user_id/meta rows, the three meta predicates, no blob",
+              st.kind == "select" and st.table == "chat" and st.columns == ["id", "user_id", "meta"] and not st.for_update
+              and len(st.predicates) == 3
+              and _where_meta(st, ["internal"], "is", True) and _where_meta(st, ["type"], "eq", "subagent")
+              and _where_meta(st, ["subagent_run", "status"], "eq", "running")
+              and len(rows) == 1 and rows[0].id == "run-1" and rows[0].user_id == "u1"
+              and rows[0].meta["subagent_run"]["status"] == "running"
+              and all(c.blob_reads == 0 for c in host.chats.values()) and host.get_chat_calls == 0,
+              (st.columns, rows, {c.id: c.blob_reads for c in host.chats.values() if c.blob_reads},
+               host.get_chat_calls))
 
 async def scenario_effects_meta_only_write():
-    session = FakeSession([[({"subagent_runs": {}},)]])
-    fx = db_effects()
-    with fake_db(session):
-        wrote = await fx.update_chat_meta("c1", lambda m: m.update({"subagent_runs": {"a": "b"}}))
-        select_stmt, update_stmt = session.statements[0], session.statements[1]
-        check("effects update_chat_meta: locks the row, reads meta only",
-              wrote is True and select_stmt == "select[chat.meta] where:chat.id == 'c1' for_update", select_stmt)
-        stmt = session.stmt_objects[-1]
-        check("effects update_chat_meta: writes ONLY the meta column, once committed",
-              update_stmt == "update[chat] where:chat.id == 'c1'"
-              and list(stmt.set_values) == ["meta"] and stmt.set_values["meta"] == {"subagent_runs": {"a": "b"}}
-              and session.commits == 1, (update_stmt, stmt.set_values, session.commits))
-        check("effects update_chat_meta: no statement in the write path names the chat blob",
-              all("chat.chat" not in s and "ChatModel" not in s for s in session.statements), session.statements)
+    from fx_host import _ChatTable
+    with db_host() as host:
+        host.lock_new_chats = True   # the blob is locked: a whole-row read would be counted
+        host.add_chat("c1", "u1", meta={"subagent_runs": {}})
+        fx = T.OpenWebUIEffects(host.request)
 
-        session2 = FakeSession([[]])   # chat does not exist
-        with fake_db(session2):
-            check("effects update_chat_meta: missing chat returns False without writing",
-                  (await fx.update_chat_meta("nope", lambda m: m.update({"x": 1}))) is False
-                  and session2.commits == 0 and len(session2.statements) == 1)
+        wrote = await fx.update_chat_meta("c1", lambda m: m.update({"subagent_runs": {"a": "b"}}))
+        select_stmt, update_stmt = host.statements[0], host.statements[1]
+        check("effects update_chat_meta: locks the row, reads meta only",
+              wrote is True
+              and select_stmt.kind == "select" and select_stmt.table == "chat" and select_stmt.columns == ["meta"]
+              and select_stmt.for_update and len(select_stmt.predicates) == 1
+              and _where(select_stmt, "id", "eq", "c1") and select_stmt.order_by_cols == [] and select_stmt._limit is None,
+              (select_stmt.columns, select_stmt.for_update))
+        check("effects update_chat_meta: writes ONLY the meta column, once committed",
+              update_stmt.kind == "update" and update_stmt.entity is _ChatTable
+              and list(update_stmt.set_values) == ["meta"]
+              and update_stmt.set_values["meta"] == {"subagent_runs": {"a": "b"}}
+              and len(update_stmt.predicates) == 1 and _where(update_stmt, "id", "eq", "c1")
+              and len(host.statements) == 2
+              and host.commits == 1,
+              (update_stmt.set_values, host.commits))
+        check("effects update_chat_meta: no statement in the write path names the chat blob",
+              all("chat" not in s.columns and "chat" not in s.set_values and not s.order_by_cols
+                  and not any(getattr(p, "col", None) == "chat" for p in s.predicates)
+                  for s in host.statements)
+              and host.chats["c1"].blob_reads == 0 and host.get_chat_calls == 0
+              and host.chats["c1"].meta == {"subagent_runs": {"a": "b"}},
+              ([s.columns for s in host.statements], host.chats["c1"].blob_reads, host.get_chat_calls))
+
+    with db_host() as host2:
+        fx2 = T.OpenWebUIEffects(host2.request)
+        check("effects update_chat_meta: missing chat returns False without writing",
+              (await fx2.update_chat_meta("nope", lambda m: m.update({"x": 1}))) is False
+              and host2.commits == 0 and len(host2.statements) == 1,
+              [s.columns for s in host2.statements])
+
+
+async def scenario_effects_write_half():
+    """The shipping write half, asserted directly: create_child_chat, append_turn,
+    retarget_turn, post_parent_briefing, start_task, stop_child are the real
+    OpenWebUIEffects methods, executed over the host stand-in."""
+    rt, fx = fresh(answer("<result>ok</result>"))
+    # Build the record by hand and create the child with the real method — no Runtime
+    # spawn, so no driver task is scheduled and nothing outlives this scenario.
+    rec = T.RunRecord(run_id="sub-0123", agent="researcher", model_id="subagent-researcher",
+                      task="a task", owner_user_id="u1", parent_chat_id="parent",
+                      parent_message_id="a0", child_chat_id="child-a", lineage=[])
+    um0, am0 = await fx.create_child_chat(rec, "first prompt", rec.model_id)
+    child = fx.chats[rec.child_chat_id]
+    # create_child_chat (real): the child is internal and carries the run
+    check("write half: create_child_chat made an internal child carrying the run",
+          child.meta["internal"] is True and child.meta["subagent_run"]["run_id"] == rec.run_id
+          and len(child.chat["history"]["messages"]) == 2 and um0 in child.chat["history"]["messages"],
+          child.meta)
+    # append_turn (real): the next turn grows the branch, no duplicated user message
+    n_before = len(child.chat["history"]["messages"])
+    um, am, hist = await fx.append_turn(rec.child_chat_id, "continue", rec.model_id)
+    msgs = child.chat["history"]["messages"]
+    check("write half: append_turn appended a user+assistant pair on the current branch",
+          len(msgs) == n_before + 2 and um in msgs and am in msgs
+          and msgs[um]["role"] == "user" and msgs[um]["content"] == "continue"
+          and msgs[am]["role"] == "assistant" and msgs[am]["parentId"] == um
+          and child.chat["history"]["currentId"] == am and len(hist) >= 2,
+          (len(msgs), child.chat["history"]["currentId"]))
+    # retarget_turn (real): an errored assistant message is reset for a fallback retry
+    msgs[am].update({"content": "stale", "done": True, "error": "boom", "model": "old"})
+    await fx.retarget_turn(rec.child_chat_id, am, "backup")
+    check("write half: retarget_turn reset the assistant message for the fallback model",
+          msgs[am]["content"] == "" and msgs[am]["done"] is False and msgs[am]["error"] is None
+          and msgs[am]["model"] == "backup", msgs[am])
+    side_am = [d for c, m, d in fx.host.message_upserts if c == rec.child_chat_id and m == am][-1]
+    check("write half: the retarget's side-table row is the MERGED message (role kept), not the partial payload",
+          side_am.get("role") == "assistant" and side_am.get("model") == "backup" and side_am.get("content") == "",
+          side_am)
+    # upsert create-on-missing: a retarget to a pruned assistant id creates the row (not a silent no-op)
+    await fx.retarget_turn(rec.child_chat_id, "pruned-am", "backup")
+    check("write half: a retarget to a pruned assistant id creates the row production-shape",
+          "pruned-am" in msgs and msgs["pruned-am"]["model"] == "backup"
+          and msgs["pruned-am"]["role"] == "assistant" and msgs["pruned-am"]["parentId"] is None
+          and child.chat["history"]["currentId"] == "pruned-am",
+          msgs.get("pruned-am"))
+    # create-on-missing, reverse lookup: an id a parent already lists (dangling link) resolves
+    # that parent, infers its role from it, and is not appended to childrenIds a second time
+    msgs[um].setdefault("childrenIds", []).append("dangling-am")
+    await fx.retarget_turn(rec.child_chat_id, "dangling-am", "backup")
+    check("write half: create-on-missing resolves the parent by reverse childrenIds lookup, no duplicate link",
+          msgs["dangling-am"]["parentId"] == um and msgs["dangling-am"]["role"] == "assistant"
+          and msgs[um]["childrenIds"].count("dangling-am") == 1,
+          (msgs.get("dangling-am"), msgs[um].get("childrenIds")))
+    # post_parent_briefing (real): idle parent -> the briefing lands with the run meta
+    busy = await fx.post_parent_briefing(rec.owner_user_id, "parent", "BRIEF <result>ok</result>",
+                                        [rec.run_id], [rec.child_chat_id], "base")
+    pmsgs = fx.chats["parent"].chat["history"]["messages"]
+    brief = [m for m in pmsgs.values() if (m.get("meta") or {}).get("type") == "subagent"]
+    check("write half: post_parent_briefing wrote the briefing into the parent with the run's delegation meta",
+          busy is False and len(brief) == 1 and brief[0]["content"] == "BRIEF <result>ok</result>"
+          and brief[0]["meta"]["delegation_id"] == rec.run_id
+          and brief[0]["meta"]["subagent_chat_id"] == rec.child_chat_id, (busy, brief))
+    # post_parent_briefing (real): busy parent -> pending meta + a socket reload
+    n_brief = len(brief)
+    fx.host.active.add("parent")
+    busy = await fx.post_parent_briefing(rec.owner_user_id, "parent", "BRIEF2", [rec.run_id],
+                                         [rec.child_chat_id], "base")
+    pmsgs = fx.chats["parent"].chat["history"]["messages"]
+    brief = [m for m in pmsgs.values() if (m.get("meta") or {}).get("type") == "subagent"]
+    check("write half: a busy parent marks the briefing pending and emits a reload",
+          busy is True and len(brief) == n_brief + 1 and brief[-1]["meta"]["status"] == "pending"
+          and len(fx.host.sio_emits) == 1 and fx.host.sio_emits[0]["data"]["data"] == {"type": "chat:reload"},
+          (busy, brief[-1].get("meta"), fx.host.sio_emits))
+    fx.host.active.discard("parent")
+    # start_task / stop_child (real): the task registry
+    async def _coro():
+        return
+    task = await fx.start_task(rec.child_chat_id, _coro())
+    check("write half: start_task registered the child's task",
+          task is not None and fx.tasks.get(rec.child_chat_id) is task)
+    await fx.stop_child(rec.child_chat_id)
+    check("write half: stop_child recorded the stop", rec.child_chat_id in fx.stopped)
+    # let the (cancelled) no-op task finish so nothing is left pending in this scenario
+    await asyncio.sleep(0)
+
+
+async def scenario_db_standin_enforcement():
+    """The DB stand-in's loud-failure branches (white-box): a non-meta update, a missing
+    chat-id predicate, and an unknown chat all raise, so the meta-only design is enforced."""
+    rt, fx = fresh(answer("<result>ok</result>"))
+    from fx_host import _ChatTable, _Statement
+    host = fx.host
+
+    def make_update(set_values, chat_id):
+        s = _Statement("update", [], "chat", host)
+        if chat_id is not None:
+            s.where(_ChatTable.id == chat_id)
+        s.values(**set_values)
+        return s
+
+    def raised_error(stmt):
+        try:
+            stmt.execute_update()
+            return None
+        except RuntimeError as e:
+            return e
+
+    make_update({"meta": {"subagent_runs": {}}}, "parent").execute_update()
+    check("db stand-in: a meta-only update on a known chat is allowed",
+          fx.chats["parent"].meta.get("subagent_runs") == {})
+    # each branch is pinned by its message, so deleting one guard cannot be masked by a neighbour
+    check("db stand-in: a non-meta column update raises the blob-write error",
+          "non-meta column" in str(raised_error(make_update({"chat": {"blob": True}}, "parent")) or ""))
+    check("db stand-in: an update without a chat-id predicate raises the missing-predicate error",
+          "without a chat-id predicate" in str(raised_error(make_update({"meta": {"x": 1}}, None)) or ""))
+    check("db stand-in: an update for an unknown chat raises the unknown-chat error",
+          "unknown chat" in str(raised_error(make_update({"meta": {"x": 1}}, "no-such-chat")) or ""))
+    # and the real update_chat_meta drives the same enforced path (the wiring, not just the statement)
+    def mutate(m):
+        m["subagent_runs"] = {"sub-0123": "child-a"}
+    ok = await fx.update_chat_meta("parent", mutate)
+    check("db stand-in: the real update_chat_meta drives the enforced update",
+          ok is True and fx.chats["parent"].meta.get("subagent_runs") == {"sub-0123": "child-a"})
+
+
+async def scenario_install_uninstall_roundtrip():
+    """install()/uninstall() are a matched pair: install makes the real effects runnable
+    offline, uninstall restores whatever was there before (a real sqlalchemy, or its
+    absence), and a re-install works after it (the first-save-wins _saved originals stay
+    intact for the next host). Module state is read via find_spec: a bare
+    stand-in has no __spec__, so find_spec classifies it distinctly from a real package
+    or an absent name."""
+    h1 = Host()
+    h1.add_chat("c1", "u1", meta={"marker": "h1"})
+    install(h1)
+    check("install/uninstall: install puts the stand-ins in place (a real read runs over them)",
+          _spec_state("open_webui") == "standin" and _spec_state("open_webui.models.chats") == "standin"
+          and (await T.OpenWebUIEffects(h1.request).chat_meta("c1")) == ("u1", {"marker": "h1"}))
+    uninstall()
+    check("install/uninstall: uninstall removes the open_webui stand-ins",
+          _spec_state("open_webui") != "standin" and _spec_state("open_webui.models.chats") != "standin")
+    check("install/uninstall: sqlalchemy is restored to real-or-absent, never the stand-in",
+          _spec_state("sqlalchemy") in ("real", "absent", "namespace"), _spec_state("sqlalchemy"))
+    install(Host())
+    check("install/uninstall: a re-install after uninstall works",
+          _spec_state("open_webui") == "standin")
+    uninstall()
 
 
 async def scenario_no_blob_reads_on_meta_paths():
-    """The runtime's own reads/writes must not touch a single chat blob."""
+    """The runtime's meta-only reads/writes (load, lineage, index, save, spawn) must not touch a
+    chat blob. The settle at the end runs the extra spawn's turn, which DOES read its child's blob —
+    expected, and it happens after the assertion, so it is not what is being measured."""
     rt, fx = fresh(answer("<result>x</result>"))
     rec, _ = await spawn(rt, fx)
     await settle(rt, fx)
     for chat in fx.chats.values():
         chat.lock_blob = True
+    locked_ids = set(fx.chats)   # the pre-existing chats; the extra spawn's child is added below
     before = (fx.get_chat_calls, fx.child_messages_calls, fx.chat_meta_calls, fx.chat_metas_calls)
 
     rt.runs.clear()
@@ -1470,11 +1435,23 @@ async def scenario_no_blob_reads_on_meta_paths():
     lineage, mine = await rt.lineage_of(rec.child_chat_id, fx)
     await rt.index(rec, fx)
     await rt.save(rec, fx)
-    await rt.spawn(fx, agent_name="researcher", task="again", context="", model="", user={"id": "u1"},
-                   parent_chat_id="parent", parent_message_id="a0", snapshot={"model_id": "base"})
+    fx.host.lock_new_chats = True   # lock any chat created from here on, at creation, so the
+                                    # spawn's own reads of the new child are counted
+    rec2, err2 = await rt.spawn(fx, agent_name="researcher", task="again", context="", model="", user={"id": "u1"},
+                                parent_chat_id="parent", parent_message_id="a0", snapshot={"model_id": "base"})
+    check("meta-only reads: the extra spawn launched a child", rec2 is not None, err2)
+    # The new child was locked at creation, so a blob read of it by the spawn's own code would
+    # count; the driver's turn reads it only at settle, after the check below.
+    locked_ids.add(rec2.child_chat_id)
     check("meta-only reads: lineage, index, save and one extra spawn read no blob at all",
           (fx.get_chat_calls, fx.child_messages_calls) == before[:2] and lineage == ["researcher"],
           (before, fx.get_chat_calls, fx.child_messages_calls, lineage))
+    check("meta-only reads: zero chat blobs were read on the monitored chats (incl. the new child)",
+          all(c.blob_reads == 0 for c in fx.chats.values() if c.id in locked_ids),
+          {c.id: c.blob_reads for c in fx.chats.values() if c.id in locked_ids and c.blob_reads})
+    # Settle the extra spawn's driver in THIS scenario's host: left pending, it would flush a
+    # briefing into the next scenario's host (the facades resolve at call time, post-install).
+    await settle(rt, fx)
 
 
 async def scenario_legacy_index_entries_still_work():
@@ -1557,9 +1534,7 @@ async def scenario_cheap_transcript_reads():
     rt2, fx2 = fresh(answer("<result>from the blob</result>"))
     rec2, _ = await spawn(rt2, fx2)
 
-    async def side_table_knows_nothing(chat_id, limit):
-        return []
-    fx2.recent_assistant_texts = side_table_knows_nothing     # a fork / an older chat
+    fx2.host.no_side_table.add(rec2.child_chat_id)            # a fork / an older chat: the real side-table read returns []
     await settle(rt2, fx2)
     check("finish: falls back to the full chat when the side table has nothing",
           rec2.result and "from the blob" in rec2.result and fx2.child_messages_calls >= 1,
@@ -1570,27 +1545,17 @@ async def scenario_agent_cache():
     reads = {"n": 0}
     models = [agent_model("researcher")]
 
-    class Model:
-        def __init__(self, mid):
-            self.id, self.base_model_id, self.is_active = mid, "base", True
-            self.meta = {"subagent": {"enabled": True, "callable_by": []}, "toolIds": []}
-            self.params = {"system": RESULT_PROMPT.format(name=mid)}
-
-        def __getattr__(self, item):
-            raise AttributeError(item)
-
     async def get_all_models():
         reads["n"] += 1
-        return [Model(m["id"]) for m in models]
+        return list(models)
 
-    saved = sys.modules.get("open_webui.models.models")
-    for name in ["open_webui", "open_webui.models", "open_webui.models.models"]:
-        sys.modules.setdefault(name, types.ModuleType(name))
-    sys.modules["open_webui.models.models"].Models = types.SimpleNamespace(get_all_models=get_all_models)
+    host = Host()
+    install(host)
+    host.set_models(get_all_models)
     cache = T.agent_cache_state()
     cache["agents"], cache["at"] = None, 0.0
     try:
-        fx = db_effects()
+        fx = T.OpenWebUIEffects(host.request)
         first = await fx.load_agents()
         again = await fx.load_agents()
         check("agents: every caller after the first is served from the cache",
@@ -1606,7 +1571,8 @@ async def scenario_agent_cache():
             async def slow():
                 await gate.wait()
                 return await real()
-            sys.modules["open_webui.models.models"].Models = types.SimpleNamespace(get_all_models=slow)
+
+            host.set_models(slow)
             tasks = [asyncio.ensure_future(fx.load_agents()) for _ in range(5)]
             await asyncio.sleep(0.05)
             gate.set()
@@ -1614,7 +1580,7 @@ async def scenario_agent_cache():
             return reads["n"]
         check("agents: concurrent cold reads refresh once (single flight)", await stampede() == 1, reads["n"])
 
-        sys.modules["open_webui.models.models"].Models = types.SimpleNamespace(get_all_models=get_all_models)
+        host.set_models(get_all_models)
         models.append(agent_model("worker"))
         cached = await fx.load_agents()
         forced = await fx.load_agents(force=True)
@@ -1623,10 +1589,7 @@ async def scenario_agent_cache():
               and reads["n"] == 2, (reads["n"], [a.model_id for a in forced]))
     finally:
         cache["agents"], cache["at"] = None, 0.0
-        if saved is None:
-            sys.modules.pop("open_webui.models.models", None)
-        else:
-            sys.modules["open_webui.models.models"] = saved
+        uninstall()
 
 
 async def scenario_wake_single_flight():
@@ -1748,17 +1711,22 @@ async def scenario_viewer_one_request_per_tick():
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
             fh.write(js)
             path = fh.name
-        proc = subprocess.run([node, "--check", path], capture_output=True, text=True)
+        try:
+            proc = subprocess.run([node, "--check", path], capture_output=True, text=True, timeout=10)
+            ok, err = proc.returncode == 0, proc.stderr.strip()[:400]
+        except subprocess.TimeoutExpired:
+            ok, err = False, "node --check timed out (10 s)"
         check("viewer: the panel script is syntactically valid JavaScript (node --check)",
-              proc.returncode == 0, proc.stderr.strip()[:400])
-        # Behaviour, not just syntax: drive the real merge() through what production did on
-        # 0885c05b (four runs, two finish, the parent is briefed, the other two finish).
-        start, end = js.index("  function merge(chat){"), js.index("  function backoff()")
+              ok, err)
+        pathlib.Path(path).unlink(missing_ok=True)   # cleaned as soon as it is done: a later ValueError cannot leak it
+        # Behaviour, not just syntax: drive the real merge() — cut from the IIFE by named
+        # boundary (entryChat -> backoff) so its real helpers run, not re-declared copies —
+        # through what production did on 0885c05b: four runs, two finish, then all finish,
+        # then every index entry vanishes.
+        frag = js[js.index("  function entryChat("):js.index("  function backoff(")]
         harness = (
-            "function hasStatus(e){ return !!(e && typeof e === 'object' && e.status); }\n"
-            "function entryChat(e){ return typeof e === 'string' ? e : String((e && e.chat) || ''); }\n"
             "var data = {scope:['a','b','c','d'], runs:['a','b','c','d'].map(function(i){return {run_id:i,status:'running',started_at:1};})};\n"
-            + js[start:end] +
+            + frag +
             "function e(st){ return {chat:'x', status:st, agent:'researcher', started_at:1, finished_at: st==='running'?null:2, note:''}; }\n"
             "var out = {};\n"
             "function snap(k){ out[k] = data.runs.map(function(r){return r.status;}).join(','); }\n"
@@ -1770,17 +1738,44 @@ async def scenario_viewer_one_request_per_tick():
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
             fh.write(harness)
             path = fh.name
-        proc = subprocess.run([node, path], capture_output=True, text=True)
+        try:
+            proc = subprocess.run([node, path], capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            proc = types.SimpleNamespace(stdout="", stderr="merge harness timed out (10 s)")
         try:
             got = json.loads(proc.stdout.strip().splitlines()[-1])
         except Exception:
             got = {"error": (proc.stderr or proc.stdout)[:400]}
-        check("viewer: every run turns done as its index entry does",
+        check("viewer: the real merge() turns each row done as its index entry does",
               got.get("two_done") == "done,done,running,running" and got.get("all_done") == "done,done,done,done", got)
-        check("viewer: a running row whose entry vanished stops reading 'running'",
+        check("viewer: the real merge() marks a running row unknown when its entry vanishes",
               got.get("entries_gone") == "unknown,unknown,unknown,unknown", got)
+        pathlib.Path(path).unlink(missing_ok=True)
     else:
-        print("(node not installed: viewer JS syntax check skipped)")
+        print("(node not installed: viewer JS syntax check and merge behaviour skipped)")
+    # The projection the panel consumes: one row per run, keyed by status and child session.
+    # (The index-entry-driven merge behaviour is covered by the node harness above.)
+    now = 1000.0
+    done = T.RunRecord(run_id="sub-aaaa", agent="researcher", model_id="subagent-researcher",
+                       task="t", owner_user_id="u1", parent_chat_id="parent", parent_message_id="a0",
+                       child_chat_id="child-a", lineage=[], status="done", started_at=900.0,
+                       finished_at=990.0, result="<result>the answer</result>", answered=True)
+    running = T.RunRecord(run_id="sub-bbbb", agent="worker", model_id="subagent-worker",
+                          task="t", owner_user_id="u1", parent_chat_id="parent", parent_message_id="a0",
+                          child_chat_id="child-b", lineage=[], status="running", started_at=950.0)
+    check("viewer: a finished run's projection shows done, with its session link",
+          T._row_json(done, now)["status"] == "done" and T._row_json(done, now)["child"] == "child-a",
+          T._row_json(done, now))
+    check("viewer: a running run's projection stays running",
+          T._row_json(running, now)["status"] == "running" and T._row_json(running, now)["child"] == "child-b",
+          T._row_json(running, now))
+    page = T.render_viewer_html([done, running], "parent", now)
+    m = re.search(r"<script type='application/json' id='" + re.escape(T.PANEL_DATA_ID) + r"'>(.*?)</script>", page, re.S)
+    data = json.loads(m.group(1)) if m else {}
+    check("viewer: the panel consumes a projection with one row per run, keyed by status and session",
+          data.get("parent") == "parent" and [r["run_id"] for r in data.get("runs", [])] == ["sub-aaaa", "sub-bbbb"]
+          and [r["status"] for r in data.get("runs", [])] == ["done", "running"]
+          and [r["child"] for r in data.get("runs", [])] == ["child-a", "child-b"], data)
     check("viewer: the panel refresh valve default is 8 s", T.Limits().panel_refresh_seconds == 8)
 
 
@@ -1799,6 +1794,9 @@ async def main():
               scenario_wake_give_up_then_recover, scenario_interrupt_vs_finish, scenario_interrupt_during_spawn,
               scenario_cancelled_is_prunable,
               scenario_effects_meta_only_reads, scenario_effects_meta_only_write,
+              scenario_effects_write_half,
+              scenario_db_standin_enforcement,
+              scenario_install_uninstall_roundtrip,
               scenario_no_blob_reads_on_meta_paths, scenario_legacy_index_entries_still_work,
               scenario_index_status_and_pruning, scenario_cheap_transcript_reads,
               scenario_agent_cache, scenario_wake_single_flight,

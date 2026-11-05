@@ -23,6 +23,10 @@ Models without a workspace record and models built on a base model are skipped.
 First run on a fresh instance: add --signup to create the admin account.
 Only Python's standard library is used.
 """
+# Vendored copy (ADR-0001): the credential-resolution / HTTP-client / TLS plumbing
+# block below is one of four copies; the canonical one is
+# open-webui-subagents/install.py. Port a fix across all four; do not patch one file
+# in isolation.
 
 from __future__ import annotations
 

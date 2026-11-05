@@ -1,10 +1,13 @@
 #!/usr/bin/env python
 """Offline tests for install.py, against an in-process fake Open WebUI.
 
-The fake keeps tools, functions, models and the subagent config in memory and
-answers like Open WebUI 0.12.3 does where it matters to the installer (401 for
-an unknown function or model, access grants replaced only when sent, toggles
-that flip). Every request is recorded, so the tests assert exact payloads.
+The fake is an in-process adapter at the `api` seam every step function already
+takes: `FakeApi` keeps tools, functions, models and the subagent config in memory
+and answers like Open WebUI 0.12.3 does where it matters to the installer (401 for
+an unknown function or model, access grants replaced only when sent, toggles that
+flip). The step functions and `main()` are driven in-process against it; one thin
+subprocess smoke test covers the real CLI's argparse and exit codes. Every request
+is recorded, so the tests assert exact payloads.
 
   python tests/test_install.py
 """
@@ -48,7 +51,7 @@ def expect_exit(fn, needle: str, name: str) -> None:
         check(False, name, "no SystemExit raised")
 
 
-# --------------------------------------------------------------------------- fake server
+# --------------------------------------------------------------------------- in-process adapter
 
 ADMIN_JWT = "jwt.admin.token"
 ADMIN_KEY = "sk-admin"
@@ -56,6 +59,7 @@ USER_KEY = "sk-user"
 CONFIG = {"ENABLE_SUBAGENTS": True, "SUBAGENTS_BACKGROUND_ENABLED": True, "SUBAGENTS_MAX_CONCURRENT": 7,
           "SUBAGENTS_MAX_ASYNC": 3, "SUBAGENTS_MAX_ITERATIONS": 11, "SUBAGENTS_MAX_OUTPUT": 1234,
           "SUBAGENTS_SYSTEM_PROMPT": "custom built-in prompt"}
+FAKE_URL = "http://localhost.fake"
 
 
 def grant(principal_type, principal_id, permission, resource="x"):
@@ -72,6 +76,7 @@ class State:
         self.config = copy.deepcopy(CONFIG)
         self.served = ["qwen3.8-27b", "other-model"]
         self.calls: list[tuple[str, str, object]] = []
+        self.base_urls: list[str] = []
 
     def writes(self):
         return [c for c in self.calls if c[0] != "GET"]
@@ -79,8 +84,7 @@ class State:
 
 def stored(content: str) -> str:
     """What Open WebUI keeps: the source after utils/plugin.py:replace_imports."""
-    return content.replace("from utils", "from open_webui.utils")
-
+    return inst.replace_imports(content)
 
 def make_handler(state: State):
     class Handler(BaseHTTPRequestHandler):
@@ -108,6 +112,8 @@ def make_handler(state: State):
                 if body == {"email": "admin@x", "password": "pw"}:
                     return self._send(200, {"token": ADMIN_JWT, "email": "admin@x", "role": "admin"})
                 return self._send(400, {"detail": "bad"})
+            if path == "/api/v1/auths/signup":
+                return self._send(200, {"token": ADMIN_JWT, "email": body["email"], "role": "admin"})
             if path == "/api/v1/auths/":
                 if token == ADMIN_JWT:
                     return self._send(200, {"email": "admin@x", "role": "admin"})
@@ -213,15 +219,148 @@ def make_handler(state: State):
     return Handler
 
 
+class FakeApi(inst.Api):
+    """In-process adapter at the `api` seam: the installer's call surface, no sockets.
+
+    Answers like Open WebUI 0.12.3 where the installer cares, and records every
+    call so the tests can assert exact payloads.
+    """
+
+    def __init__(self, state, base_url=FAKE_URL, token=None, ssl_context=None):
+        super().__init__(base_url, token=token, ssl_context=ssl_context)
+        self.state = state
+        state.base_urls.append(base_url)
+
+    def call(self, method, path, body=None):
+        s = self.state
+        s.calls.append((method, path, copy.deepcopy(body)))
+        token = self.token
+        if path == "/api/v1/auths/signin":
+            if body == {"email": "admin@x", "password": "pw"}:
+                return {"token": ADMIN_JWT, "email": "admin@x", "role": "admin"}
+            raise inst.ApiError(400, method, path, "bad")
+        if path == "/api/v1/auths/signup":
+            return {"token": ADMIN_JWT, "email": body["email"], "role": "admin"}
+        if path == "/api/v1/auths/":
+            if token == ADMIN_JWT:
+                return {"email": "admin@x", "role": "admin"}
+            if token in (ADMIN_KEY, USER_KEY):
+                raise inst.ApiError(403, method, path, "A human session is required.")
+            raise inst.ApiError(401, method, path, "invalid")
+        if token not in (ADMIN_JWT, ADMIN_KEY):
+            raise inst.ApiError(403 if token == USER_KEY else 401, method, path, "forbidden")
+        return self._route(method, path, body)
+
+    def _route(self, method, path, body):
+        s = self.state
+        if path == "/api/v1/users/?page=1":
+            return {"users": []}
+        if path == "/api/models":
+            return {"data": [{"id": m} for m in s.served]}
+        if path == "/api/v1/configs/subagents":
+            if method == "POST":
+                if set(body) != set(CONFIG):
+                    raise inst.ApiError(422, method, path, "missing fields")
+                s.config = copy.deepcopy(body)
+            return s.config
+        # tools
+        if path == "/api/v1/tools/create":
+            s.tools[body["id"]] = {**body, "content": stored(body["content"]), "user_id": "u1",
+                                   "access_grants": [grant(g["principal_type"], g["principal_id"], g["permission"])
+                                                     for g in body.get("access_grants") or []]}
+            return s.tools[body["id"]]
+        if path.startswith("/api/v1/tools/id/"):
+            tid, _, action = path[len("/api/v1/tools/id/"):].partition("/")
+            if tid not in s.tools:
+                raise inst.ApiError(404 if not action else 401, method, path, "not found")
+            if action == "":
+                return s.tools[tid]
+            if action == "update":
+                tool = s.tools[tid]
+                tool.update({k: body[k] for k in ("name", "meta")}, content=stored(body["content"]))
+                if body.get("access_grants") is not None:
+                    tool["access_grants"] = [grant(g["principal_type"], g["principal_id"], g["permission"])
+                                             for g in body.get("access_grants")]
+                return tool
+            if action == "delete" and method == "DELETE":
+                del s.tools[tid]
+                return True
+        # functions
+        if path == "/api/v1/functions/create":
+            s.functions[body["id"]] = {**body, "content": stored(body["content"]), "type": "filter",
+                                       "is_active": False, "is_global": False}
+            return s.functions[body["id"]]
+        if path.startswith("/api/v1/functions/id/"):
+            fid, _, action = path[len("/api/v1/functions/id/"):].partition("/")
+            if fid not in s.functions:
+                raise inst.ApiError(401, method, path, "not found")
+            fn = s.functions[fid]
+            if action == "":
+                return fn
+            if action == "update":
+                fn.update({k: body[k] for k in ("name", "meta")}, content=stored(body["content"]))
+                return fn
+            if action == "toggle":
+                fn["is_active"] = not fn["is_active"]
+                return fn
+            if action == "toggle/global":
+                fn["is_global"] = not fn["is_global"]
+                return fn
+            if action == "delete" and method == "DELETE":
+                del s.functions[fid]
+                return True
+        # models
+        if path == "/api/v1/models/all":
+            return list(s.models.values())
+        if path == "/api/v1/models/create":
+            if body["id"] in s.models:
+                raise inst.ApiError(401, method, path, "taken")
+            s.models[body["id"]] = {**copy.deepcopy(body), "user_id": "u1",
+                                    "access_grants": [grant(g["principal_type"], g["principal_id"], g["permission"],
+                                                            body["id"]) for g in body.get("access_grants") or []]}
+            return s.models[body["id"]]
+        if path == "/api/v1/models/model/update":
+            model = s.models.get(body["id"])
+            if not model:
+                raise inst.ApiError(401, method, path, "not found")
+            model.update({k: copy.deepcopy(body[k]) for k in ("name", "meta", "params", "base_model_id")})
+            if body.get("access_grants") is not None:
+                model["access_grants"] = [grant(g["principal_type"], g["principal_id"], g["permission"], body["id"])
+                                          for g in body.get("access_grants")]
+            return model
+        if path == "/api/v1/models/model/delete":
+            if body["id"] not in s.models:
+                raise inst.ApiError(401, method, path, "not found")
+            del s.models[body["id"]]
+            return True
+        raise inst.ApiError(404, method, path, f"no route {method} {path}")
+
+
 @contextlib.contextmanager
-def fake_server():
+def fake_api():
+    """Drive the step functions and main() in-process: install.Api becomes a FakeApi."""
     state = State()
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    real = inst.Api
+    inst.Api = lambda base_url, token=None, ssl_context=None: FakeApi(state, base_url, token=token, ssl_context=ssl_context)
     try:
-        yield state, f"http://127.0.0.1:{httpd.server_port}"
+        yield state
     finally:
-        httpd.shutdown()
+        inst.Api = real
+
+
+class TableApi(inst.Api):
+    """A canned-response fake for identify(): one status per path, calls recorded."""
+
+    def __init__(self, table, token="x"):
+        super().__init__(FAKE_URL, token=token)
+        self.table, self.calls = table, []
+
+    def get(self, path):
+        self.calls.append(path)
+        status, body = self.table.get(path, (404, None))
+        if status >= 400:
+            raise inst.ApiError(status, "GET", path, str(body))
+        return body
 
 
 @contextlib.contextmanager
@@ -237,8 +376,13 @@ def clean_env():
         os.environ.update(saved)
 
 
-def run(url, *args, source_dir=None) -> tuple[int, str]:
-    """Run install.main in-process, from an empty cwd so no stray .env is read."""
+def run(url: str, *args, source_dir=None) -> tuple[int, str]:
+    """Run install.main in-process, from an empty cwd so no stray .env is read.
+
+    `url` is the --base-url the real CLI gets. The in-process tests pass
+    FAKE_URL (the FakeApi never opens a socket); the TLS block passes a real
+    https:// URL so the full handshake happens over a real connection.
+    """
     argv = ["--base-url", url, *args]
     if source_dir is not None:
         argv += ["--source-dir", str(source_dir)]
@@ -283,7 +427,7 @@ def test_agent_files() -> None:
     hc = PROMPTS["healthcheck"]["system"]
     check("Never call `subagent`" in hc and all(s in hc for s in (
         "## Target status", "## What happened", "## Findings/work so far", "## Recommendation")),
-        "agents: healthcheck spawns nothing and reports the four sections")
+          "agents: healthcheck spawns nothing and reports the four sections")
     check("wait" in hc and "interrupt" in hc and "cancel" in hc and "respawn" in hc,
           "agents: healthcheck recommendation names wait / interrupt / cancel / respawn")
     check('subagent(agent="reviewer"' in PROMPTS["worker"]["system"],
@@ -316,8 +460,8 @@ def expected_model(name: str, base="qwen3.8-27b", fallbacks=(), public=True) -> 
 
 
 def test_fresh_install(src) -> None:
-    with fake_server() as (state, url):
-        code, out = run(url, "--token", ADMIN_JWT, source_dir=src)
+    with fake_api() as state:
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
         check(code == 0, "install: exits 0", out)
         posts = {p: b for m, p, b in state.writes()}
         tool_src = (src / "tool.py").read_text()
@@ -352,7 +496,7 @@ def test_fresh_install(src) -> None:
 
         # second run: nothing written, all unchanged
         before = len(state.writes())
-        code, out = run(url, "--token", ADMIN_JWT, source_dir=src)
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
         writes = state.writes()[before:]
         check(code == 0 and writes == [], "reinstall: no writes at all", str(writes)[:300])
         flat = [" ".join(l.split()) for l in out.splitlines()]
@@ -363,8 +507,8 @@ def test_fresh_install(src) -> None:
 
 
 def test_preserves_admin_edits(src) -> None:
-    with fake_server() as (state, url):
-        run(url, "--token", ADMIN_JWT, source_dir=src)
+    with fake_api() as state:
+        run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
         m = state.models["subagent-worker"]
         m["meta"]["toolIds"] = ["web_search", "subagents"]
         m["meta"]["skillIds"] = ["my_skill"]
@@ -380,7 +524,7 @@ def test_preserves_admin_edits(src) -> None:
         state.tools["subagents"]["access_grants"].append(grant("group", "g2", "write"))
 
         before = len(state.writes())
-        code, out = run(url, "--token", ADMIN_JWT, source_dir=src)
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
         updates = [b for _, p, b in state.writes()[before:] if p == "/api/v1/models/model/update"]
         check(code == 0 and [b["id"] for b in updates] == ["subagent-worker"],
               "update: only the edited model is updated", str([b["id"] for b in updates]))
@@ -407,7 +551,7 @@ def test_preserves_admin_edits(src) -> None:
 
         # an explicit --base-model and --fallback-model re-point every agent
         before = len(state.writes())
-        run(url, "--token", ADMIN_JWT, "--base-model", "other-model", "--fallback-model", "fb1",
+        run(FAKE_URL, "--token", ADMIN_JWT, "--base-model", "other-model", "--fallback-model", "fb1",
             "--fallback-model", "fb2", source_dir=src)
         updates = {b["id"]: b for _, p, b in state.writes()[before:] if p == "/api/v1/models/model/update"}
         check(set(updates) == {f"subagent-{n}" for n in inst.AGENT_NAMES},
@@ -417,13 +561,13 @@ def test_preserves_admin_edits(src) -> None:
 
         # unchanged after that, with the same flags
         before = len(state.writes())
-        run(url, "--token", ADMIN_JWT, "--base-model", "other-model", "--fallback-model", "fb1",
+        run(FAKE_URL, "--token", ADMIN_JWT, "--base-model", "other-model", "--fallback-model", "fb1",
             "--fallback-model", "fb2", source_dir=src)
         check(state.writes()[before:] == [], "base-model: rerun with the same flags is a no-op")
 
 
 def test_partial_and_toggles(src) -> None:
-    with fake_server() as (state, url):
+    with fake_api() as state:
         # tool exists with stale content and no public grant; filter exists inactive but global
         state.tools["subagents"] = {"id": "subagents", "name": "Old", "content": "old", "user_id": "u1",
                                     "meta": {"description": "old", "manifest": {"x": 1}}, "access_grants": []}
@@ -434,7 +578,7 @@ def test_partial_and_toggles(src) -> None:
         state.models["subagent-reviewer"] = expected_model("reviewer")
         state.models["subagent-reviewer"]["access_grants"] = [grant("user", "*", "read", "subagent-reviewer")]
         state.config["ENABLE_SUBAGENTS"] = False
-        code, out = run(url, "--token", ADMIN_JWT, source_dir=src)
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
         writes = state.writes()
         tool_update = next((b for _, p, b in writes if p == "/api/v1/tools/id/subagents/update"), None)
         check(tool_update is not None and tool_update["access_grants"] == [
@@ -456,33 +600,33 @@ def test_partial_and_toggles(src) -> None:
 
 
 def test_keep_builtin_private_scopes(src) -> None:
-    with fake_server() as (state, url):
-        run(url, "--token", ADMIN_JWT, "--keep-builtin", "--private", source_dir=src)
+    with fake_api() as state:
+        run(FAKE_URL, "--token", ADMIN_JWT, "--keep-builtin", "--private", source_dir=src)
         check(state.config == CONFIG and not any(p == "/api/v1/configs/subagents" for _, p, _ in state.calls),
               "--keep-builtin: config never read or written")
         creates = [b for _, p, b in state.writes() if p.endswith("/create")]
         check(all(b.get("access_grants", []) == [] for b in creates), "--private: no public grants")
         # --private never strips an existing public grant either
         before = len(state.writes())
-        run(url, "--token", ADMIN_JWT, "--keep-builtin", "--private", source_dir=src)
+        run(FAKE_URL, "--token", ADMIN_JWT, "--keep-builtin", "--private", source_dir=src)
         check(state.writes()[before:] == [], "--private: rerun is a no-op")
 
-    with fake_server() as (state, url):
-        run(url, "--token", ADMIN_JWT, "--agents-only", source_dir=pathlib.Path("/nonexistent"))
+    with fake_api() as state:
+        run(FAKE_URL, "--token", ADMIN_JWT, "--agents-only", source_dir=pathlib.Path("/nonexistent"))
         check(not state.tools and not state.functions and len(state.models) == 4,
               "--agents-only: models only, tool.py not needed")
-    with fake_server() as (state, url):
-        run(url, "--token", ADMIN_JWT, "--no-agents", source_dir=src)
+    with fake_api() as state:
+        run(FAKE_URL, "--token", ADMIN_JWT, "--no-agents", source_dir=src)
         check(state.tools and state.functions and not state.models, "--no-agents: tool and filter only")
         check(not any(p == "/api/models" for _, p, _ in state.calls), "--no-agents: base model not checked")
 
-    with fake_server() as (state, url):
-        code, out = run(url, "--token", ADMIN_JWT, "--base-model", "missing-model", source_dir=src)
+    with fake_api() as state:
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, "--base-model", "missing-model", source_dir=src)
         check(code == 0 and "missing-model" in out and "warning" in out and len(state.models) == 4,
               "base-model: absent model warns but installs", out)
 
-    with fake_server() as (state, url):
-        run(url, "--token", ADMIN_JWT, "--id-prefix", "t_", source_dir=src)
+    with fake_api() as state:
+        run(FAKE_URL, "--token", ADMIN_JWT, "--id-prefix", "t_", source_dir=src)
         check(set(state.tools) == {"t_subagents"} and set(state.functions) == {"t_subagents_global"}
               and set(state.models) == {f"t_subagent-{n}" for n in inst.AGENT_NAMES}
               and all(m["meta"]["toolIds"] == ["t_subagents"] for m in state.models.values()),
@@ -491,20 +635,20 @@ def test_keep_builtin_private_scopes(src) -> None:
 
 
 def test_missing_tool(src) -> None:
-    with fake_server() as (state, url), tempfile.TemporaryDirectory() as empty:
-        expect_exit(lambda: run(url, "--token", ADMIN_JWT, source_dir=pathlib.Path(empty)),
+    with fake_api() as state, tempfile.TemporaryDirectory() as empty:
+        expect_exit(lambda: run(FAKE_URL, "--token", ADMIN_JWT, source_dir=pathlib.Path(empty)),
                     "tool.py does not exist", "missing tool.py: clear message")
         check(state.calls == [], "missing tool.py: fails before touching the server")
 
 
 def test_uninstall(src) -> None:
-    with fake_server() as (state, url):
-        run(url, "--token", ADMIN_JWT, source_dir=src)
+    with fake_api() as state:
+        run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
         state.tools["other_tool"] = {"id": "other_tool", "name": "x", "content": "", "meta": {}, "access_grants": []}
         state.models["my-model"] = {"id": "my-model", "meta": {}, "params": {}}
         state.functions["other_fn"] = {"id": "other_fn", "is_active": True, "is_global": True}
         before = len(state.writes())
-        code, out = run(url, "--token", ADMIN_JWT, "--uninstall", source_dir=pathlib.Path("/nonexistent"))
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, "--uninstall", source_dir=pathlib.Path("/nonexistent"))
         writes = state.writes()[before:]
         check(code == 0 and set(state.models) == {"my-model"} and set(state.tools) == {"other_tool"}
               and set(state.functions) == {"other_fn"}, "uninstall: removes only installer-owned resources")
@@ -519,47 +663,35 @@ def test_uninstall(src) -> None:
         check("ENABLE_SUBAGENTS" in out and "true" in out, "uninstall: prints how to re-enable the built-in", out)
 
         before = len(state.writes())
-        code, out = run(url, "--token", ADMIN_JWT, "--uninstall")
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, "--uninstall")
         check(code == 0 and state.writes()[before:] == [] and out.count("absent") == 6,
               "uninstall: idempotent, missing resources reported absent", out)
 
-    with fake_server() as (state, url):
-        run(url, "--token", ADMIN_JWT, source_dir=src)
-        run(url, "--token", ADMIN_JWT, "--uninstall", "--agents-only")
+    with fake_api() as state:
+        run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        run(FAKE_URL, "--token", ADMIN_JWT, "--uninstall", "--agents-only")
         check(not state.models and state.tools and state.functions, "uninstall --agents-only keeps tool+filter")
 
 
 def test_auth_flows(src) -> None:
-    with fake_server() as (state, url):
-        code, out = run(url, "--email", "admin@x", "--password", "pw", source_dir=src)
+    with fake_api() as state:
+        code, out = run(FAKE_URL, "--email", "admin@x", "--password", "pw", source_dir=src)
         check(code == 0 and "Signed in as admin@x" in out, "auth: email+password signs in", out[:200])
-        code, out = run(url, "--token", ADMIN_KEY, "--keep-builtin", source_dir=src)
+        code, out = run(FAKE_URL, "--token", ADMIN_KEY, "--keep-builtin", source_dir=src)
         check(code == 0 and "an API key" in out, "auth: admin API key proven via the admin-only route", out[:200])
-        expect_exit(lambda: run(url, "--token", USER_KEY, source_dir=src), "not an admin",
+        expect_exit(lambda: run(FAKE_URL, "--token", USER_KEY, source_dir=src), "not an admin",
                     "auth: non-admin API key refused")
-        expect_exit(lambda: run(url, "--token", "garbage", source_dir=src), "rejected", "auth: bad token refused")
+        expect_exit(lambda: run(FAKE_URL, "--token", "garbage", source_dir=src), "rejected", "auth: bad token refused")
 
 
 def test_credentials() -> None:
     # identify() against a canned table, as in the sibling suite
-    class FakeApi(inst.Api):
-        def __init__(self, table):
-            super().__init__("http://fake", token="x")
-            self.table, self.calls = table, []
-
-        def get(self, path):
-            self.calls.append(path)
-            status, body = self.table.get(path, (404, None))
-            if status >= 400:
-                raise inst.ApiError(status, "GET", path, str(body))
-            return body
-
-    jwt = FakeApi({"/api/v1/auths/": (200, {"email": "a@b.c", "role": "admin"})})
+    jwt = TableApi({"/api/v1/auths/": (200, {"email": "a@b.c", "role": "admin"})})
     check(inst.identify(jwt).get("role") == "admin" and jwt.calls == ["/api/v1/auths/"],
           "identify: a JWT answers from /auths/ with no fallback probe")
-    key = FakeApi({"/api/v1/auths/": (403, {}), "/api/v1/users/?page=1": (200, {})})
+    key = TableApi({"/api/v1/auths/": (403, {}), "/api/v1/users/?page=1": (200, {})}, token=ADMIN_KEY)
     check(inst.identify(key).get("role") == "admin", "identify: API key admin via admin-only route")
-    broken = FakeApi({"/api/v1/auths/": (500, {})})
+    broken = TableApi({"/api/v1/auths/": (500, {})})
     try:
         inst.identify(broken)
         check(False, "identify: a 500 is raised, not mistaken for a credential problem", "no error")
@@ -580,6 +712,7 @@ def test_credentials() -> None:
             check(inst.setting(dotenv, "token") == "from-env", ".env: environment beats .env")
         check(inst.load_dotenv(pathlib.Path(tmp) / "missing") == {}, ".env: missing file is fine")
 
+    # credential precedence: CLI flags > environment > .env, a token beats email+password
     cli = {"token": "cli-token"}
     env = {"token": "env-token"}
     file = {"token": "file-token", "email": "f@x", "password": "pw"}
@@ -590,12 +723,15 @@ def test_credentials() -> None:
     mode, _, email, password = inst.choose_credential({"password": "cli-pw"}, {}, file)
     check((mode, email, password) == ("password", "f@x", "cli-pw"),
           "priority: --password beats a .env token, email filled from .env", f"{mode} {email} {password}")
+    mode, _, email, password = inst.choose_credential({"password": "cli-pw"}, {}, {"email": "f@x"})
+    check((mode, email, password) == ("password", "f@x", "cli-pw"),
+          "priority: --password with only an email in .env still resolves the email", f"{mode} {email} {password}")
     check(inst.choose_credential({}, {}, {})[0] is None, "priority: nothing resolves to no credential")
 
-    # end to end: a .env beside the cwd supplies URL and token; env var overrides it
-    with fake_server() as (state, url), tempfile.TemporaryDirectory() as tmp, clean_env():
+    # end to end: a .env in the cwd supplies URL *and* token; the environment beats the token
+    with fake_api() as state, tempfile.TemporaryDirectory() as tmp, clean_env():
         src = make_sources(pathlib.Path(tmp))
-        (pathlib.Path(tmp) / ".env").write_text(f"OPENWEBUI_URL={url}\nJWT=garbage\n")
+        (pathlib.Path(tmp) / ".env").write_text("OPENWEBUI_URL=http://dotenv-url.example\nJWT=garbage\n", encoding="utf-8")
         cwd = os.getcwd()
         os.chdir(tmp)
         try:
@@ -603,18 +739,22 @@ def test_credentials() -> None:
             with contextlib.redirect_stdout(io.StringIO()):
                 code = inst.main(["--source-dir", str(src), "--keep-builtin"])
             check(code == 0 and len(state.models) == 4,
-                  ".env end to end: URL from .env, environment token beats the .env JWT")
+                  ".env end to end: install succeeds with a .env in the cwd")
+            check("http://dotenv-url.example" in state.base_urls,
+                  ".env end to end: the base URL came from the cwd .env, not from the http://localhost:8080 default")
         finally:
             os.chdir(cwd)
 
 
-def test_tls() -> None:
+def test_tls(src) -> None:
     insecure = inst.build_ssl_context(insecure=True)
     check(insecure.verify_mode == ssl.CERT_NONE and insecure.check_hostname is False, "ssl: --insecure disables")
     default = inst.build_ssl_context()
     check(default.verify_mode == ssl.CERT_REQUIRED and default.check_hostname, "ssl: default verifies")
     expect_exit(lambda: inst.build_ssl_context(ca_bundle="/nonexistent/ca.pem"), "does not exist",
                 "ssl: missing --ca-bundle reported")
+    # A self-signed HTTPS server: the default context refuses with advice, and both
+    # escapes (--ca-bundle, --insecure) install end to end over a real handshake.
     if not shutil.which("openssl"):
         print("[SKIP] TLS integration: openssl not installed")
         return
@@ -635,13 +775,32 @@ def test_tls() -> None:
         try:
             expect_exit(lambda: inst.Api(url).get("/api/v1/auths/"), "--ca-bundle",
                         "tls: untrusted certificate explains how to trust it")
-            src = make_sources(pathlib.Path(tmp))
-            code, _ = run(url, "--token", ADMIN_JWT, "--ca-bundle", str(cert), source_dir=src)
-            check(code == 0 and len(state.models) == 4, "tls: --ca-bundle install works end to end")
+            code, out = run(url, "--token", ADMIN_JWT, "--ca-bundle", str(cert), source_dir=src)
+            check(code == 0 and len(state.models) == 4, "tls: --ca-bundle install works end to end", out[-600:])
             code, out = run(url, "--token", ADMIN_JWT, "--insecure", source_dir=src)
-            check(code == 0 and "TLS verification is OFF" in out, "tls: --insecure install works and warns")
+            check(code == 0 and "TLS verification is OFF" in out, "tls: --insecure install works and warns", out[-600:])
         finally:
             httpd.shutdown()
+            httpd.server_close()
+
+
+def test_smoke_subprocess() -> None:
+    """The real CLI, run as a subprocess: argparse and exit codes (no server)."""
+    clean = {k: v for k, v in os.environ.items()
+             if k not in {n for names in inst.ENV_KEYS.values() for n in names}}
+    exe = [sys.executable, str(ROOT / "install.py")]
+    help_res = subprocess.run(exe + ["--help"], env=clean, capture_output=True, text=True)
+    check(help_res.returncode == 0 and "usage" in help_res.stdout.lower(),
+          "smoke: --help exits 0 and prints usage", help_res.stdout[:100])
+    no_cred = subprocess.run(exe + ["--base-url", "http://127.0.0.1:9"], env=clean,
+                             capture_output=True, text=True, cwd=str(ROOT))
+    check(no_cred.returncode == 2 and "usage" in no_cred.stderr,
+          "smoke: no credential -> argparse exit 2 (hermetic: a .env credential would change the exit)",
+          f"rc={no_cred.returncode} {no_cred.stderr[:100]}")
+    missing = subprocess.run(exe + ["--token", "x", "--base-url", "http://127.0.0.1:9",
+                                    "--source-dir", "/nonexistent"],
+                             env=clean, capture_output=True, text=True, cwd=str(ROOT))
+    check(missing.returncode != 0, "smoke: missing source dir -> non-zero exit", f"rc={missing.returncode}")
 
 
 def main() -> int:
@@ -656,7 +815,8 @@ def main() -> int:
         test_uninstall(src)
         test_auth_flows(src)
         test_credentials()
-        test_tls()
+        test_tls(src)
+        test_smoke_subprocess()
     failed = [r for r in results if not r[0]]
     print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
     return 0 if not failed else 1

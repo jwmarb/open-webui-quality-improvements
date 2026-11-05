@@ -150,6 +150,10 @@ def main() -> int:
     mode, token, email, password = iv.choose_credential({}, {}, only_creds)
     check(mode == "password" and email == "f@x" and password == "pw",
           "priority: email/password in .env works", f"{mode} {email}")
+    mode, token, email, password = iv.choose_credential(
+        {"token": None, "email": None, "password": "cli-pw"}, {}, {"email": "f@x"})
+    check(mode == "password" and email == "f@x" and password == "cli-pw",
+          "priority: --password with only an email in .env still resolves the email", f"{mode} {email} {password}")
     check(iv.choose_credential({}, {}, {})[0] is None, "priority: nothing anywhere resolves to no credential")
 
     # Regression: .env keys are aliases (JWT=), and the layer must be normalised first.

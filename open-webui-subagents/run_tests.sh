@@ -20,8 +20,10 @@ status=0
 run() { echo; echo "=== $*"; "$@" || status=1; }
 
 run "$PYTHON" -m py_compile tool.py filter.py install.py tests/*.py
-# Undefined names compile fine and only fail when the line runs. The offline suites use fake
-# effects, so the real OpenWebUIEffects methods never execute there. pyflakes catches them.
+# Undefined names compile fine and only fail when the line runs. The offline suite now drives the
+# real OpenWebUIEffects over tests/fx_host.py, so most of its write half executes here — but not
+# every branch does, so pyflakes stays as the only check on the paths no scenario reaches. 4c09d95
+# was a NameError of exactly that kind, caught by this gate rather than by a test.
 if "$PYTHON" -m pyflakes --version >/dev/null 2>&1; then
   no_undefined_names() { ! "$PYTHON" -m pyflakes tool.py filter.py install.py | grep -E "undefined name|referenced before assignment"; }
   run no_undefined_names
