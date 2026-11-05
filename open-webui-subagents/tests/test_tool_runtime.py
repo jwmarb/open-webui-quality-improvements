@@ -452,6 +452,23 @@ async def scenario_refusals():
         tools.valves.max_concurrent = 0
         out = await tools.subagent(agent="researcher", task="Find X", __request__=req, __user__={"id": "u1"}, __chat_id__="parent")
         check("refuse: capacity", "capacity" in out)
+        # Byte-exact pins: substring checks alone would let a paraphrase through
+        # (the discipline was "copy the strings, do not paraphrase").
+        out = await tools.subagent(agent="nope", task="Find X", __request__=req, __user__={"id": "u1"}, __chat_id__="parent")
+        check("refuse: exact sentence (unknown agent)",
+              out == 'Error: Unknown agent "nope". Available agents: researcher, worker, reviewer.', out)
+        out = await tools.subagent(agent="researcher", task="Find X", __request__=req, __user__={"id": "u1"}, __chat_id__="local:abc")
+        check("refuse: exact sentence (temporary chat)",
+              out == "Error: subagents need a saved chat (not a temporary chat or channel).", out)
+        out = await tools.subagent(agent="researcher", task="Find X", __request__=req, __user__={"id": "u1"}, __chat_id__="")
+        check("refuse: exact sentence (no chat)",
+              out == "Error: a saved chat and a signed-in user are required.", out)
+        out = await tools.subagent(agent="researcher", task="   ", __request__=req, __user__={"id": "u1"}, __chat_id__="parent")
+        check("refuse: exact sentence (empty task)",
+              out == "Error: task must not be empty — and it must be self-contained: the subagent sees no conversation.", out)
+        check("refuse: exact sentence (capacity)",
+              await tools.subagent(agent="researcher", task="Find X", __request__=req, __user__={"id": "u1"}, __chat_id__="parent")
+              == "Error: subagent capacity reached (0 running). Wait for a briefing, or cancel one.")
 
 
 async def scenario_nesting():
@@ -2281,6 +2298,9 @@ async def scenario_reload_does_not_keep_the_old_registry_class():
               rec is not None and T.RUN_ID_RE.match(rec.run_id) and rec.run_id in rt2.runs, (err, rec and rec.run_id))
         await settle(rt2, fx)
     finally:
+        for t in (rt2.liveness_task, rt2.sweep_task):
+            if t is not None and not t.done():
+                t.cancel()
         T.Runtime.VERSION = old_version
         reg.runtime = orig_runtime
 
