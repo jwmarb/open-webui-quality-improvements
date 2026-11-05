@@ -403,8 +403,9 @@ class RunRecord:
 @dataclass(frozen=True)
 class DelegationRequest:
     """What a caller asks for: one self-contained task for one named agent.
-    Frozen so a half-built request cannot be mutated between the refusal
-    checks and the spawn."""
+    Frozen fields, so a half-built request cannot be swapped out between the
+    refusal checks and the spawn (the snapshot dict it points at is shared,
+    not copied)."""
     agent_name: str
     task: str
     context: str
@@ -417,11 +418,12 @@ class DelegationRequest:
 
 @dataclass(frozen=True)
 class DelegationRefused:
-    """Why Runtime did not start a delegation, as a code plus raw data — never prose.
-    Tools.refusal_text is the one place that turns it into the sentence the model reads,
-    so Runtime holds no model-facing text. ``detail`` is the code's datum (the agent name,
-    the running count, the lineage rule, the launch exception); ``names`` is the roster the
-    caller may use, where the sentence lists one."""
+    """Why Runtime did not start a delegation: a code plus its datum, not the
+    sentence. Tools.refusal_text is the one place that turns the code into the
+    sentence the model reads, so Runtime holds no model-facing text of its own.
+    ``detail`` is the code's datum (the agent name, the running count, the
+    launch exception — and for the lineage code, the rule sentence); ``names``
+    is the roster the caller may use, where the sentence lists one."""
     reason: str   # empty-task | no-chat | temporary-chat | unknown-agent | healthcheck | lineage | capacity | launch-failed
     detail: str = ""
     names: tuple = ()
@@ -2257,10 +2259,14 @@ def _source_version() -> str:
 Runtime.VERSION = _source_version()
 # The per-generation state: the four names a reload must NOT adopt because
 # they are process-local (the clock, the limits, the tick flag, the liveness
-# loop). Every other attribute on the old runtime is adopted by reference.
-# This deny-list prevents the "'Runtime' object has no attribute 'swept'" crash
-# that an enumerated allow-list caused when a 17th table was added without
-# being listed: the new runtime silently dropped it and the next access failed.
+# loop). Everything else on the old runtime is adopted by reference — except
+# `registry`, which is rebuilt as this generation's class with the old tables
+# carried into it (see _runtime).
+# A deny-list, not an enumerated allow-list, because a 17th table added in a
+# future commit is adopted automatically, with nothing to update. (The measured
+# "'Runtime' object has no attribute 'swept'" crash was the opposite failure:
+# a reload kept the OLD object and new code hit a name the old instance lacks —
+# which is why the VERSION check above yields a fresh runtime, not the old one.)
 _PER_GENERATION_STATE = frozenset({"clock", "limits", "ticking", "liveness_task"})
 # The read-only @property names that delegate to the registry's tables: not settable,
 # so the adoption loop skips them; the registry's tables are carried separately (below).
@@ -2301,6 +2307,11 @@ def _runtime() -> Runtime:
             # allocate run ids would break this generation's spawn). The new runtime keeps
             # its own new-class registry and takes the old one's tables by reference —
             # structurally, so a table added to the registry later is carried too.
+            # The ledger, the Effects instances in the tables, and the RunRecords are the
+            # same story: old-generation objects carried by reference. Harmless while their
+            # classes stay unchanged; if one changes, in-flight runs would call the old
+            # class's methods, and a process restart is the clean fix. This comment is the
+            # only record of that — no ADR covers reload adoption.
             for name, value in vars(old_registry).items():
                 if name != "_rt":
                     setattr(rt.registry, name, value)
