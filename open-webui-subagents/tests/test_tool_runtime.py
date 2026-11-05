@@ -944,13 +944,13 @@ async def scenario_wake_give_up_then_recover():
 async def scenario_interrupt_vs_finish():
     release = asyncio.Event()
     rt, fx = fresh(answer("<result>done</result>"))
-    orig_register = rt.registry.register
+    orig_after = rt._after_terminal
 
-    async def slow_register(rec, fx_):
-        if rec.status == "done" and not release.is_set():
+    async def slow_after(rec, fx_, status):
+        if status == "done" and not release.is_set():
             await release.wait()
-        await orig_register(rec, fx_)
-    rt.registry.register = slow_register
+        await orig_after(rec, fx_, status)
+    rt._after_terminal = slow_after
     rec, _ = await spawn(rt, fx)
     for _ in range(20):
         await asyncio.sleep(0.01)
@@ -1558,6 +1558,36 @@ async def scenario_registry_register_persistence():
           rec4 is None and "failed to launch" in err4, (rec4, err4))
 
 
+async def scenario_registry_transition_is_one_call():
+    """transition is one call that writes the status and both persistence halves: the
+    child record and the parent entry move together, an illegal move touches neither,
+    and a transition onto an already-terminal record is a no-op (not an overwrite)."""
+    rt, fx = fresh(answer("<result>done</result>"))
+    rec, _ = await spawn(rt, fx)
+    # 1. One call moves the child record AND the parent entry to cancelled.
+    ok = await rt.registry.transition(rec.run_id, "cancelled")
+    child_status = fx.chats[rec.child_chat_id].meta["subagent_run"]["status"]
+    parent_entry = fx.chats["parent"].meta["subagent_runs"][rec.run_id]
+    check("transition: one call writes the status into the child record and the parent entry",
+          ok and rec.status == "cancelled" and child_status == "cancelled"
+          and parent_entry["status"] == "cancelled", (ok, rec.status, child_status, parent_entry))
+
+    # 2. An illegal move (cancelled -> running) leaves both halves untouched, returns False.
+    ok2 = await rt.registry.transition(rec.run_id, "running")
+    after_child = fx.chats[rec.child_chat_id].meta["subagent_run"]["status"]
+    after_parent = fx.chats["parent"].meta["subagent_runs"][rec.run_id]["status"]
+    check("transition: an illegal move touches neither half and returns False",
+          ok2 is False and rec.status == "cancelled" and after_child == "cancelled"
+          and after_parent == "cancelled", (ok2, rec.status, after_child, after_parent))
+
+    # 3. A transition onto an already-terminal record is a no-op, not a status overwrite.
+    rec3, _ = await spawn(rt, fx)
+    await rt.registry.transition(rec3.run_id, "failed", cause="launch-failed", label=None)
+    ok3 = await rt.registry.transition(rec3.run_id, "failed", cause="launch-failed", label=None)
+    check("transition: a launch-failed move on an already-terminal record is a no-op",
+          ok3 is False and rec3.status == "failed", (ok3, rec3.status))
+
+
 async def scenario_index_status_and_pruning():
     rt, fx = fresh(answer("<result>done</result>"))
     rec, _ = await spawn(rt, fx)
@@ -1945,6 +1975,7 @@ async def main():
               scenario_install_uninstall_roundtrip,
               scenario_no_blob_reads_on_meta_paths, scenario_legacy_index_entries_still_work,
               scenario_registry_reads_through_interface, scenario_registry_register_persistence,
+              scenario_registry_transition_is_one_call,
               scenario_index_status_and_pruning, scenario_cheap_transcript_reads,
               scenario_agent_cache, scenario_wake_single_flight,
               scenario_wake_timeout_keeps_one_task_and_no_stray_exception,

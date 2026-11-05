@@ -68,7 +68,7 @@ WAKE_ROUNDS = 3                  # follow-up wakes after one that was busy (see 
 TERMINAL = ("done", "failed", "cancelled")
 LEGAL_TRANSITIONS = {
     "running": {"done", "failed", "cancelled"},
-    "failed": {"done"},  # bounded late completion only — see transition()
+    "failed": {"done"},  # bounded late completion only — see RunRegistry.transition
     "done": set(),
     "cancelled": set(),
 }
@@ -399,19 +399,6 @@ class RunRecord:
         return rec
 
 
-def transition(rec: RunRecord, to: str, now: float, *, cause: Optional[str] = None) -> bool:
-    """The only writer of status/finished_at. Returns False (and changes nothing) for illegal moves."""
-    if to not in LEGAL_TRANSITIONS.get(rec.status, set()):
-        return False
-    if rec.status == "failed" and to == "done":
-        if (rec.finished_at or rec.started_at) + REVIVAL_WINDOW_SECONDS < now:
-            return False
-        cause = cause or "late-completion"
-    rec.status = to
-    rec.finished_at = now
-    if cause:
-        rec.cause = cause
-    return True
 
 
 class RunRegistry:
@@ -563,6 +550,47 @@ class RunRegistry:
         """Remember this run: persist its child record, then refresh its parent entry."""
         await self.save(rec, fx)
         await self._index_write(rec, fx)
+
+    @classmethod
+    def transition_status(cls, rec: RunRecord, to: str, now: float, *, cause: Optional[str] = None) -> bool:
+        """Pure status move: the only writer of status/finished_at. Returns False (and
+        changes nothing) for illegal moves. A recent failed -> done is a bounded late
+        completion; a stale one is refused (see REVIVAL_WINDOW_SECONDS)."""
+        if to not in LEGAL_TRANSITIONS.get(rec.status, set()):
+            return False
+        if rec.status == "failed" and to == "done":
+            if (rec.finished_at or rec.started_at) + REVIVAL_WINDOW_SECONDS < now:
+                return False
+            cause = cause or "late-completion"
+        rec.status = to
+        rec.finished_at = now
+        if cause:
+            rec.cause = cause
+        return True
+
+    async def transition(self, run_id: str, status: str, *, cause: Optional[str] = None,
+                         fx=None, label: Optional[str] = "the terminal state") -> bool:
+        """'This run is now status': one call that writes the status and both persistence
+        halves. Returns False (and changes nothing) for illegal moves. On a legal move it
+        persists the child record (always swallowed) and, when label is not None, the
+        parent entry (caught and logged with the label). label=None skips the parent
+        write (the launch-failed path: the launch's own index write is the one that
+        fails it)."""
+        rec = self.runs.get(run_id)
+        if rec is None:
+            return False
+        if not self.transition_status(rec, status, self._rt.clock(), cause=cause):
+            return False
+        fxe = fx if fx is not None else (self.effects.get(run_id) or next(iter(self.effects.values()), None))
+        if fxe is None:
+            return True
+        await self.save(rec, fxe)
+        if label is not None:
+            try:
+                await self._index_write(rec, fxe)
+            except Exception:
+                log.exception("subagents: could not record %s of %s in its parent", label, run_id)
+        return True
 
 
 # --- rendering --------------------------------------------------------------
@@ -1563,9 +1591,8 @@ class Runtime:
             self.tasks[rec.run_id] = await fx.start_task(
                 rec.child_chat_id, self._drive(rec, agent, fx, um, am, [{"role": "user", "content": prompt}]))
         except Exception as exc:
-            transition(rec, "failed", self.clock(), cause="launch-failed")
             rec.error = str(exc)
-            await self.registry.save(rec, fx)   # child only: the launch already failed
+            await self.registry.transition(rec.run_id, "failed", cause="launch-failed", label=None)
             return None, f"failed to launch the subagent: {exc}"
         finally:
             self.launching.discard(rec.run_id)
@@ -1624,11 +1651,7 @@ class Runtime:
         except asyncio.CancelledError:
             if rec.status == "running" and rec.cause != "interrupted":
                 # stop_item_tasks without our cancel(): e.g. the user pressed stop in the child chat.
-                transition(rec, "cancelled", self.clock(), cause="stopped")
-                try:
-                    await self.registry.register(rec, fx)
-                except Exception:
-                    log.exception("subagents: could not record the cancellation of %s in its parent", rec.run_id)
+                await self.registry.transition(rec.run_id, "cancelled", cause="stopped", label="the cancellation")
                 self._enqueue(rec, "done")
             raise
         except Exception as exc:
@@ -1704,17 +1727,13 @@ class Runtime:
         reports = [r["message"] for r in rec.reports if not r.get("system")]
         result = extract_run_result(texts, reports, agent_prompt, last_truncated)
         rec.answered, rec.result, rec.salvaged_from = result.answered, result.text or None, result.salvaged_from
-        if not transition(rec, status, self.clock(), cause=cause):
+        if not await self.registry.transition(rec.run_id, status, cause=cause, label="the terminal state"):
             return
         # From here the run is terminal; a cancel (interrupt/stop racing the end of a turn) must not skip its
         # briefing. Finish the bookkeeping in a shielded task.
         await asyncio.shield(asyncio.ensure_future(self._after_terminal(rec, fx, status)))
 
     async def _after_terminal(self, rec: RunRecord, fx, status: str) -> None:
-        try:
-            await self.registry.register(rec, fx)  # the panel reads terminal states from the parent chat
-        except Exception:
-            log.exception("subagents: could not record the terminal state of %s in its parent", rec.run_id)
 
         if (not rec.answered and status in ("done", "failed") and self.limits.health_checks
                 and rec.agent != HEALTHCHECK_AGENT and not rec.health_check_of):
@@ -1922,12 +1941,8 @@ class Runtime:
 
     async def cancel(self, rec: RunRecord, fx) -> str:
         async with self.lock(f"run:{rec.run_id}"):
-            if not transition(rec, "cancelled", self.clock(), cause="cancelled by caller"):
+            if not await self.registry.transition(rec.run_id, "cancelled", cause="cancelled by caller", label="the cancellation"):
                 return f"{rec.run_id} is already {rec.status}."
-            try:
-                await self.registry.register(rec, fx)  # persist before the destructive stop; a cancelled run shows as cancelled on the panel too
-            except Exception:
-                log.exception("subagents: could not record the cancellation of %s in its parent", rec.run_id)
 
             await fx.stop_child(rec.child_chat_id)
             task = self.tasks.get(rec.run_id)
