@@ -420,7 +420,7 @@ class DelegationRequest:
 class DelegationRefused:
     """Why Runtime did not start a delegation: a code plus its datum, not the
     sentence. Tools.refusal_text is the one place that turns the code into the
-    sentence the model reads, so Runtime holds no model-facing text of its own.
+    sentence the model reads, so Runtime holds no refusal prose of its own.
     ``detail`` is the code's datum (the agent name, the running count, the
     launch exception — and for the lineage code, the rule sentence); ``names``
     is the roster the caller may use, where the sentence lists one."""
@@ -2263,10 +2263,13 @@ Runtime.VERSION = _source_version()
 # `registry`, which is rebuilt as this generation's class with the old tables
 # carried into it (see _runtime).
 # A deny-list, not an enumerated allow-list, because a 17th table added in a
-# future commit is adopted automatically, with nothing to update. (The measured
+# future commit is adopted automatically, with nothing to update. The trade-off
+# is the other direction: a NEW per-generation name must be added here, or the
+# adoption silently carries a stale one instead of failing. (The measured
 # "'Runtime' object has no attribute 'swept'" crash was the opposite failure:
 # a reload kept the OLD object and new code hit a name the old instance lacks —
-# which is why the VERSION check above yields a fresh runtime, not the old one.)
+# which is why the VERSION check at the top of _runtime() yields a fresh
+# runtime, not the old one.)
 _PER_GENERATION_STATE = frozenset({"clock", "limits", "ticking", "liveness_task"})
 # The read-only @property names that delegate to the registry's tables: not settable,
 # so the adoption loop skips them; the registry's tables are carried separately (below).
@@ -2307,11 +2310,14 @@ def _runtime() -> Runtime:
             # allocate run ids would break this generation's spawn). The new runtime keeps
             # its own new-class registry and takes the old one's tables by reference —
             # structurally, so a table added to the registry later is carried too.
-            # The ledger, the Effects instances in the tables, and the RunRecords are the
-            # same story: old-generation objects carried by reference. Harmless while their
-            # classes stay unchanged; if one changes, in-flight runs would call the old
-            # class's methods, and a process restart is the clean fix. This comment is the
-            # only record of that — no ADR covers reload adoption.
+            # The ledger, the Effects instances in the tables, and the RunRecords are
+            # carried the same way: old-generation objects in this generation's code.
+            # In-flight coroutines calling their own old methods is the designed, safe
+            # half; the hazard is the other direction — a field added to RunRecord or
+            # Ledger.__init__ is absent on a carried instance, so new code hits
+            # AttributeError on live state. A process restart is the clean fix if one
+            # of those classes changes shape. ADR-0002 covers why adoption exists;
+            # nothing records this hazard.
             for name, value in vars(old_registry).items():
                 if name != "_rt":
                     setattr(rt.registry, name, value)

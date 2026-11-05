@@ -466,9 +466,9 @@ async def scenario_refusals():
         out = await tools.subagent(agent="researcher", task="   ", __request__=req, __user__={"id": "u1"}, __chat_id__="parent")
         check("refuse: exact sentence (empty task)",
               out == "Error: task must not be empty — and it must be self-contained: the subagent sees no conversation.", out)
+        out = await tools.subagent(agent="researcher", task="Find X", __request__=req, __user__={"id": "u1"}, __chat_id__="parent")
         check("refuse: exact sentence (capacity)",
-              await tools.subagent(agent="researcher", task="Find X", __request__=req, __user__={"id": "u1"}, __chat_id__="parent")
-              == "Error: subagent capacity reached (0 running). Wait for a briefing, or cancel one.")
+              out == "Error: subagent capacity reached (0 running). Wait for a briefing, or cancel one.", out)
 
 
 async def scenario_nesting():
@@ -486,8 +486,12 @@ async def scenario_nesting():
     check("nest: worker may delegate to reviewer", r is not None and r.lineage == ["worker"], err)
     _, err = await spawn(rt, fx, agent="researcher", parent=w.child_chat_id)
     check("nest: worker may not call an orchestrator-only agent", "orchestrator only" in err, err)
+    check("nest: exact sentence (orchestrator-only)",
+          err == 'Error: "researcher" may be called by the orchestrator only, not by "worker". Agents you may call: reviewer.', err)
     _, err2 = await spawn(rt, fx, agent="worker", parent=r.child_chat_id)
     check("nest: cycle refused from the grandchild", "already in this delegation chain" in err2, err2)
+    check("nest: exact sentence (cycle)",
+          err2 == 'Error: "worker" is already in this delegation chain (worker → reviewer → worker); an agent may not delegate to itself or an ancestor. Agents you may call: none.', err2)
     await settle(rt, fx, rounds=10)
     check("nest: the reviewer's briefing is queued for the worker's loop, not posted as an Open WebUI wake",
           any(T.BRIEFING_HEADER in m and r.run_id in m for m in w.inbox) and not any(b["parent"] == w.child_chat_id for b in fx.briefings),
@@ -2245,7 +2249,7 @@ async def scenario_spawn_reservation_window():
     got, err = await spawn(rt2, fx2)
     idx = fx2.chats["parent"].meta.get(T.RunRegistry.INDEX_KEY) or {}
     check("reservation: a child-creation failure leaves no parent index entry behind",
-          got is None and "failed to launch the subagent: chat create down" in err and idx == {}, (err, idx))
+          got is None and err == "Error: failed to launch the subagent: chat create down" and idx == {}, (err, idx))
 
     out = await rt2.spawn(fx2, T.DelegationRequest(agent_name="nope", task="t", context="", model="",
                                                    parent_chat_id="parent", parent_message_id="a0",
@@ -2281,6 +2285,7 @@ async def scenario_reload_does_not_keep_the_old_registry_class():
     _, fx = fresh(answer("<result>x</result>"))
     reg = T.shared_registry()
     orig_runtime = getattr(reg, "runtime", None)
+    rt2 = None
     try:
         reg.runtime = rt1
         T.Runtime.VERSION = "pin: cross-generation reload"
@@ -2298,9 +2303,10 @@ async def scenario_reload_does_not_keep_the_old_registry_class():
               rec is not None and T.RUN_ID_RE.match(rec.run_id) and rec.run_id in rt2.runs, (err, rec and rec.run_id))
         await settle(rt2, fx)
     finally:
-        for t in (rt2.liveness_task, rt2.sweep_task):
-            if t is not None and not t.done():
-                t.cancel()
+        if rt2 is not None:
+            for t in (rt2.liveness_task, rt2.sweep_task):
+                if t is not None and not t.done():
+                    t.cancel()
         T.Runtime.VERSION = old_version
         reg.runtime = orig_runtime
 
