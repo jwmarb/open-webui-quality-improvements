@@ -554,8 +554,9 @@ class RunRegistry:
         The parent entry write is swallowed by default — a mid-run report must not
         fail on a parent-meta hiccup — and propagates only when ``propagate_parent``
         is set (the launch: the index write is the one that fails it). ``log_label``
-        names the failure in the log (the terminal and cancellation paths); without
-        it the generic save message is used.
+        names the failure in the log (the terminal and cancellation paths); without it
+        the failure is logged as a parent-index write that follows an attempted child
+        write.
         """
         await self._save(rec, fx)
         try:
@@ -567,7 +568,7 @@ class RunRegistry:
                 log.exception("subagents: could not record %s of %s in its parent", log_label, rec.run_id)
             else:
                 log.exception("subagents: could not record run %s in its parent index "
-                              "(the child record was written)", rec.run_id)
+                              "(the child record write was attempted, not confirmed)", rec.run_id)
 
     @classmethod
     def transition_status(cls, rec: RunRecord, to: str, now: float, *, cause: Optional[str] = None) -> bool:
@@ -594,7 +595,8 @@ class RunRegistry:
         persists the child record (always swallowed) and, when ``write_parent`` is set,
         the parent entry (caught and logged with ``log_label``). ``write_parent=False``
         skips the parent entry (the launch-failed path: a launch that failed before
-        ``register`` never wrote one, and re-raising there would mask the launch error).
+        ``register`` never wrote one, and writing one there would announce a run that
+        never started).
         It does NOT repair an entry a later failure left behind — spawn writes the entry
         before ``start_task``, so a launch that dies after that keeps a stale entry."""
         rec = self.runs.get(run_id)
