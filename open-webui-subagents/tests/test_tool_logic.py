@@ -262,13 +262,6 @@ check("index entry: bounded to one clipped line",
       len(T.RunRegistry.note(rec(error="boom " * 200))) <= T.RunRegistry.NOTE_CHARS)
 check("index entry: a failed run's note is its error",
       T.RunRegistry.note(rec(status="failed", finished_at=2, error="model 429")) == "model 429")
-big = {f"sub-{i:04d}": f"child-{i}" for i in range(3 * T.RunRegistry.INDEX_MAX)}
-kept = T.RunRegistry.prune(big)
-check("index: every write bounds it to the newest entries, oldest dropped",
-      len(kept) == T.RunRegistry.INDEX_MAX and "sub-0000" not in kept and "sub-0599" in kept
-      and "sub-0399" not in kept, (len(kept), sorted(kept)[:1]))
-check("index: an in-bounds index is returned as the same object (no rewrite)",
-      T.RunRegistry.prune({"a": "b"}) is not None and T.RunRegistry.prune({"a": "b"}) == {"a": "b"})
 check("index: the bound is small enough for one parent (200 x ~200 bytes, not 51 x answers)",
       T.RunRegistry.INDEX_MAX == 200 and T.RunRegistry.NOTE_CHARS == 160)
 

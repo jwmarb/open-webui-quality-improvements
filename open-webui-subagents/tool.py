@@ -526,6 +526,44 @@ class RunRegistry:
                 out.append(rec)
         return sorted(out, key=lambda r: r.started_at)
 
+    # --- the write path -----------------------------------------------------
+    async def save(self, rec: RunRecord, fx) -> None:
+        """Persist the child record. Always swallows: the in-memory record still
+        drives the run, so a persistence hiccup is logged, not fatal."""
+        rec_json = rec.to_json()
+
+        def mutate(meta: dict) -> None:
+            meta["subagent_run"] = rec_json
+        try:
+            await fx.update_chat_meta(rec.child_chat_id, mutate)
+        except Exception:
+            log.exception("subagents: saving run %s failed (in-memory record still drives it)", rec.run_id)
+
+    async def _index_write(self, rec: RunRecord, fx) -> None:
+        """Refresh this run's entry in its parent's meta.subagent_runs.
+
+        The entry is a small status snapshot, not just the child chat id, because the
+        panel reads the parent chat and nothing else. It is re-written ONLY when the
+        entry is absent or its recorded status differs from the record's status — never
+        on a note change — so a mid-run report never adds a parent-blob write. It never
+        carries the run's answer (that arrives in the briefing). Propagates: the caller
+        decides whether a parent-meta failure is fatal (launch) or logged (terminal).
+        """
+        def mutate(meta: dict) -> None:
+            idx = meta.get("subagent_runs") if isinstance(meta.get("subagent_runs"), dict) else {}
+            if self.entry_status(idx.get(rec.run_id)) != rec.status:
+                idx[rec.run_id] = self.entry(rec)
+            # The parent index entry is deliberately kept: the panel reads a run's terminal
+            # status from it, and a poll that lands after the entry is gone keeps showing
+            # "running" forever. Entries are small and prune() caps them on every write.
+            meta["subagent_runs"] = self.prune(idx)
+        await fx.update_chat_meta(rec.parent_chat_id, mutate)
+
+    async def register(self, rec: RunRecord, fx) -> None:
+        """Remember this run: persist its child record, then refresh its parent entry."""
+        await self.save(rec, fx)
+        await self._index_write(rec, fx)
+
 
 # --- rendering --------------------------------------------------------------
 
@@ -1440,30 +1478,6 @@ class Runtime:
 
     # --- persistence ----------------------------------------------------
 
-    async def save(self, rec: RunRecord, fx) -> None:
-        rec_json = rec.to_json()
-
-        def mutate(meta: dict) -> None:
-            meta["subagent_run"] = rec_json
-        try:
-            await fx.update_chat_meta(rec.child_chat_id, mutate)
-        except Exception:
-            log.exception("subagents: saving run %s failed (in-memory record still drives it)", rec.run_id)
-
-    async def index(self, rec: RunRecord, fx) -> None:
-        """Write/update this run's entry in its parent's meta.subagent_runs.
-
-        The entry is a small status snapshot, not just the child chat id, because the
-        panel reads the parent chat and nothing else. It is re-written on every status
-        change so terminal states are visible without a child read, and it never
-        carries the run's answer (that arrives in the briefing).
-        """
-        def mutate(meta: dict) -> None:
-            idx = meta.get("subagent_runs") if isinstance(meta.get("subagent_runs"), dict) else {}
-            idx[rec.run_id] = RunRegistry.entry(rec)
-            meta["subagent_runs"] = RunRegistry.prune(idx)
-        await fx.update_chat_meta(rec.parent_chat_id, mutate)
-
     async def load_parent_runs(self, parent_chat_id: str, user_id: str, fx) -> list[RunRecord]:
         """Runs indexed by this parent chat. Delegates to the registry's tolerant reader
         (registry.for_parent), which rehydrates from child chats after a restart."""
@@ -1545,13 +1559,13 @@ class Runtime:
             if parent_chat_id not in self.snapshots or snapshot:
                 self.snapshots[parent_chat_id] = snapshot
             um, am = await fx.create_child_chat(rec, prompt, chain[0])
-            await self.index(rec, fx)
+            await self.registry.register(rec, fx)
             self.tasks[rec.run_id] = await fx.start_task(
                 rec.child_chat_id, self._drive(rec, agent, fx, um, am, [{"role": "user", "content": prompt}]))
         except Exception as exc:
             transition(rec, "failed", self.clock(), cause="launch-failed")
             rec.error = str(exc)
-            await self.save(rec, fx)
+            await self.registry.save(rec, fx)   # child only: the launch already failed
             return None, f"failed to launch the subagent: {exc}"
         finally:
             self.launching.discard(rec.run_id)
@@ -1605,13 +1619,16 @@ class Runtime:
                     rec.continuations += 1
                 elif kind == "nudge":
                     rec.nudges += 1
-                await self.save(rec, fx)
+                await self.registry.register(rec, fx)
                 um, am, messages = await fx.append_turn(rec.child_chat_id, follow, rec.fallback_chain[rec.model_index])
         except asyncio.CancelledError:
             if rec.status == "running" and rec.cause != "interrupted":
                 # stop_item_tasks without our cancel(): e.g. the user pressed stop in the child chat.
                 transition(rec, "cancelled", self.clock(), cause="stopped")
-                await self.save(rec, fx)
+                try:
+                    await self.registry.register(rec, fx)
+                except Exception:
+                    log.exception("subagents: could not record the cancellation of %s in its parent", rec.run_id)
                 self._enqueue(rec, "done")
             raise
         except Exception as exc:
@@ -1694,9 +1711,8 @@ class Runtime:
         await asyncio.shield(asyncio.ensure_future(self._after_terminal(rec, fx, status)))
 
     async def _after_terminal(self, rec: RunRecord, fx, status: str) -> None:
-        await self.save(rec, fx)
         try:
-            await self.index(rec, fx)  # the panel reads terminal states from the parent chat
+            await self.registry.register(rec, fx)  # the panel reads terminal states from the parent chat
         except Exception:
             log.exception("subagents: could not record the terminal state of %s in its parent", rec.run_id)
 
@@ -1740,7 +1756,7 @@ class Runtime:
             if hc is None:
                 return False
             target.health_check_run = hc.run_id
-            await self.save(target, fx)
+            await self.registry.register(target, fx)
             return True
         finally:
             self.hc_in_flight.discard(target.run_id)
@@ -1803,8 +1819,8 @@ class Runtime:
                 if ev is not None:
                     ev.set()
                 for m in terminal:
-                    await self.save(self.runs[m], fx)
-                await self.save(waiter, fx)
+                    await self.registry.register(self.runs[m], fx)
+                await self.registry.register(waiter, fx)
                 return briefing
             try:
                 await fx.post_parent_briefing(rec.owner_user_id, parent_chat_id, briefing, mentioned, child_ids,
@@ -1820,7 +1836,7 @@ class Runtime:
                 return None
             self.ledger.mark_briefed(terminal)
             for m in terminal:
-                await self.save(self.runs[m], fx)
+                await self.registry.register(self.runs[m], fx)
             if waiter is not None:
                 return briefing  # a finished subagent session: the record is in its chat; nobody to wake
             await self._wake(rec.owner_user_id, parent_chat_id, fx)
@@ -1890,7 +1906,7 @@ class Runtime:
     async def report(self, rec: RunRecord, fx, message: str) -> None:
         rec.reports.append({"at": self.clock(), "message": message})
         rec.last_activity_at = self.clock()
-        await self.save(rec, fx)
+        await self.registry.register(rec, fx)
         self._enqueue(rec, "report", len(rec.reports) - 1)
 
     async def message(self, rec: RunRecord, fx, text: str) -> str:
@@ -1901,16 +1917,15 @@ class Runtime:
             ev = self.wakeups.get(rec.run_id)
             if ev is not None:
                 ev.set()  # a run waiting on its own sub-runs takes the message now
-            await self.save(rec, fx)
+            await self.registry.register(rec, fx)
             return f"Queued for {rec.run_id}; it is delivered as its next turn when the current one ends."
 
     async def cancel(self, rec: RunRecord, fx) -> str:
         async with self.lock(f"run:{rec.run_id}"):
             if not transition(rec, "cancelled", self.clock(), cause="cancelled by caller"):
                 return f"{rec.run_id} is already {rec.status}."
-            await self.save(rec, fx)  # persist before the destructive stop
             try:
-                await self.index(rec, fx)  # a cancelled run shows as cancelled on the panel too
+                await self.registry.register(rec, fx)  # persist before the destructive stop; a cancelled run shows as cancelled on the panel too
             except Exception:
                 log.exception("subagents: could not record the cancellation of %s in its parent", rec.run_id)
 
@@ -1961,7 +1976,7 @@ class Runtime:
                 self.tasks[rec.run_id] = await fx.start_task(rec.child_chat_id, self._drive(rec, agent, fx, um, am, messages))
             finally:
                 self.launching.discard(rec.run_id)
-            await self.save(rec, fx)
+            await self.registry.register(rec, fx)
             return f"Interrupted {rec.run_id} and sent the new instructions; it keeps its session and will brief you when done."
 
 

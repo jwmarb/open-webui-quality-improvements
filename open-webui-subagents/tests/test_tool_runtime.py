@@ -944,13 +944,13 @@ async def scenario_wake_give_up_then_recover():
 async def scenario_interrupt_vs_finish():
     release = asyncio.Event()
     rt, fx = fresh(answer("<result>done</result>"))
-    orig_save = rt.save
+    orig_register = rt.registry.register
 
-    async def slow_save(rec, fx_):
+    async def slow_register(rec, fx_):
         if rec.status == "done" and not release.is_set():
             await release.wait()
-        await orig_save(rec, fx_)
-    rt.save = slow_save
+        await orig_register(rec, fx_)
+    rt.registry.register = slow_register
     rec, _ = await spawn(rt, fx)
     for _ in range(20):
         await asyncio.sleep(0.01)
@@ -1434,8 +1434,7 @@ async def scenario_no_blob_reads_on_meta_paths():
           (fx.chat_meta_calls - meta_at, fx.chat_metas_calls - metas_at, len(runs)))
 
     lineage, mine = await rt.lineage_of(rec.child_chat_id, fx)
-    await rt.index(rec, fx)
-    await rt.save(rec, fx)
+    await rt.registry.register(rec, fx)   # index + save fused: still meta-only
     fx.host.lock_new_chats = True   # lock any chat created from here on, at creation, so the
                                     # spawn's own reads of the new child are counted
     rec2, err2 = await rt.spawn(fx, agent_name="researcher", task="again", context="", model="", user={"id": "u1"},
@@ -1472,7 +1471,7 @@ async def scenario_legacy_index_entries_still_work():
     runs = await rt.load_parent_runs("parent", "u1", fx)
     check("legacy index entry (plain string) still rehydrates its run",
           any(r.run_id == "sub-aaaa" for r in runs), [r.run_id for r in runs])
-    await rt.index(rec, fx)
+    await rt.registry.register(rec, fx)
     index = fx.chats["parent"].meta["subagent_runs"]
     check("a rewrite keeps the legacy entry it did not touch",
           index.get("sub-aaaa") == "legacy-child" and isinstance(index.get(rec.run_id), dict), index)
@@ -1504,6 +1503,59 @@ async def scenario_registry_reads_through_interface():
           "sub-aaaa" in ids, ids)
     check("registry: for_parent returns both indexed runs",
           len(runs) == 2 and rec.run_id in ids and "sub-aaaa" in ids, ids)
+
+
+async def scenario_registry_register_persistence():
+    """register is one verb for 'remember this run': it owns the cap, the keep-policy,
+    and both failure modes (the child write always swallows; the parent write propagates
+    at spawn and is caught+logged at the terminal/cancel sites)."""
+    # 1. Cap: a 260-entry parent is bounded to INDEX_MAX with the newest kept.
+    rt, fx = fresh(answer("<result>x</result>"))
+    rec, _ = await spawn(rt, fx)
+    await settle(rt, fx)
+    fx.chats["parent"].meta["subagent_runs"] = {f"sub-{i:04x}": f"child-{i}" for i in range(260)}
+    await rt.registry.register(rec, fx)
+    kept = fx.chats["parent"].meta["subagent_runs"]
+    check("index: every write bounds the parent index to the newest entries",
+          len(kept) == T.RunRegistry.INDEX_MAX and rec.run_id in kept and "sub-0000" not in kept, len(kept))
+
+    # 2. Keep: a briefed, pruned run keeps its terminal entry (the panel reads it).
+    rt2, fx2 = fresh(answer("<result>done</result>"))
+    rec2, _ = await spawn(rt2, fx2)
+    await settle(rt2, fx2)
+    await rt2.tick()          # prunes the briefed run from memory
+    await asyncio.sleep(0.05)
+    runs2 = await rt2.registry.for_parent("parent", "u1", fx2)
+    kept2 = [r for r in runs2 if r.run_id == rec2.run_id]
+    check("index: a briefed, pruned run keeps its terminal entry (the panel reads it)",
+          kept2 and kept2[0].status == "done" and kept2[0].child_chat_id == rec2.child_chat_id
+          and rec2.run_id not in rt2.tasks, (kept2, list(rt2.tasks)))
+
+    # 3a. Failure mode: a child-meta failure is swallowed and the run keeps driving.
+    rt3, fx3 = fresh(answer("<result>x</result>"))
+    rec3, _ = await spawn(rt3, fx3)
+    orig_um = fx3.update_chat_meta
+    async def um_child_fail(chat_id, mutate):
+        if chat_id == rec3.child_chat_id:
+            raise RuntimeError("child meta down")
+        return await orig_um(chat_id, mutate)
+    fx3.update_chat_meta = um_child_fail
+    await rt3.registry.register(rec3, fx3)   # must not raise
+    check("register: a child-meta failure is swallowed, the record still drives",
+          rec3.run_id in rt3.runs and rec3.status == "running", (rec3.run_id, rec3.status))
+    fx3.update_chat_meta = orig_um
+
+    # 3b. Failure mode: a parent-meta failure at spawn propagates and fails the launch.
+    rt4, fx4 = fresh(answer("<result>x</result>"))
+    orig_um4 = fx4.update_chat_meta
+    async def um_parent_fail(chat_id, mutate):
+        if chat_id == "parent":
+            raise RuntimeError("parent meta down")
+        return await orig_um4(chat_id, mutate)
+    fx4.update_chat_meta = um_parent_fail
+    rec4, err4 = await spawn(rt4, fx4)
+    check("register: a parent-meta failure at spawn fails the launch (launch-failed)",
+          rec4 is None and "failed to launch" in err4, (rec4, err4))
 
 
 async def scenario_index_status_and_pruning():
@@ -1542,7 +1594,7 @@ async def scenario_index_status_and_pruning():
           fx3.chats["parent"].meta["subagent_runs"])
 
     fx3.chats["parent"].meta["subagent_runs"] = {f"sub-{i:04x}": f"child-{i}" for i in range(260)}
-    await rt3.index(rec3, fx3)
+    await rt3.registry.register(rec3, fx3)
     kept = fx3.chats["parent"].meta["subagent_runs"]
     check("index: every write bounds the parent index to the newest entries",
           len(kept) == T.RunRegistry.INDEX_MAX and rec3.run_id in kept and "sub-0000" not in kept, len(kept))
@@ -1892,7 +1944,7 @@ async def main():
               scenario_db_standin_enforcement,
               scenario_install_uninstall_roundtrip,
               scenario_no_blob_reads_on_meta_paths, scenario_legacy_index_entries_still_work,
-              scenario_registry_reads_through_interface,
+              scenario_registry_reads_through_interface, scenario_registry_register_persistence,
               scenario_index_status_and_pruning, scenario_cheap_transcript_reads,
               scenario_agent_cache, scenario_wake_single_flight,
               scenario_wake_timeout_keeps_one_task_and_no_stray_exception,
