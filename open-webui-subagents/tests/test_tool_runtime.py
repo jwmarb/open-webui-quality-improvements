@@ -1619,6 +1619,39 @@ async def scenario_registry_transition_is_one_call():
     check("transition: a launch-failed move on an already-terminal record is a no-op",
           ok3 is False and rec3.status == "failed", (ok3, rec3.status))
 
+async def scenario_child_record_key_is_one_home():
+    """The persisted child record is named once (RunRegistry.RECORD_KEY), produced once
+    (RunRegistry.child_meta), and every reader — the startup sweep included — looks it
+    up under that same key. The emitted meta must be byte-identical to what the inline
+    dict was."""
+    rt, fx = fresh(answer("<result>x</result>"))
+    rec, _ = await spawn(rt, fx)
+    await settle(rt, fx)
+    meta = fx.chats[rec.child_chat_id].meta
+    check("child record: the child meta carries exactly one record key, named by the registry",
+          [k for k in meta if k.startswith("subagent_run")] == [T.RunRegistry.RECORD_KEY]
+          and meta[T.RunRegistry.RECORD_KEY]["run_id"] == rec.run_id, list(meta))
+    check("child record: the spawn-produced meta is exactly what child_meta emits (byte-identical)",
+          json.dumps(meta) == json.dumps(T.RunRegistry.child_meta(rec)), (meta, T.RunRegistry.child_meta(rec)))
+    # A chat whose meta was built by child_meta (record still running) is found by the
+    # sweep and reconciled — the sweep rehydrates through the same key.
+    stale = dict(T.RunRegistry.child_meta(rec))
+    stale[T.RunRegistry.RECORD_KEY] = {
+        **stale[T.RunRegistry.RECORD_KEY], "run_id": "sub-bead", "status": "running",
+        "finished_at": None, "child_chat_id": "orphan-sweep"}
+    fx.chats["orphan-sweep"] = Chat("orphan-sweep", "u1", meta=stale,
+                                    chat={"history": {"currentId": None, "messages": {}}})
+    rt2 = T.Runtime()
+    rt2.limits = T.Limits(liveness_seconds=3600, health_checks=False)
+    rt2.ledger.window = 0.05
+    await rt2.startup_sweep(fx)
+    await asyncio.sleep(0.15)
+    check("child record: the startup sweep rehydrates a child_meta-built chat through the same key",
+          "sub-bead" in rt2.runs and rt2.runs["sub-bead"].status == "failed"
+          and rt2.runs["sub-bead"].cause == "orphaned", rt2.runs.get("sub-bead"))
+
+
+
 
 async def scenario_index_status_and_pruning():
     rt, fx = fresh(answer("<result>done</result>"))
@@ -2045,6 +2078,7 @@ async def main():
               scenario_registry_reads_through_interface, scenario_registry_register_persistence,
               scenario_registry_keep_policy_note_only,
               scenario_registry_transition_is_one_call,
+              scenario_child_record_key_is_one_home,
               scenario_index_status_and_pruning, scenario_cheap_transcript_reads,
               scenario_agent_cache, scenario_wake_single_flight,
               scenario_wake_timeout_keeps_one_task_and_no_stray_exception,

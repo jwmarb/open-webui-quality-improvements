@@ -415,6 +415,8 @@ class RunRegistry:
 
     INDEX_MAX = 200      # parent meta.subagent_runs entries kept
     NOTE_CHARS = 160     # one clipped status line per index entry (never the answer)
+    RECORD_KEY = "subagent_run"   # child-chat meta: the persisted record's key
+    INDEX_KEY = "subagent_runs"   # parent-chat meta: the status-snapshot index's key
 
     def __init__(self, rt: "Runtime") -> None:
         self._rt = rt
@@ -478,6 +480,17 @@ class RunRegistry:
             return index
         return dict(list(index.items())[len(index) - keep:])
 
+    @classmethod
+    def child_meta(cls, rec: RunRecord) -> dict:
+        """The child chat's meta — the record's only producer. A chat is a subagent's
+        child when it is created with this (a *copy* of the meta is not the run — the
+        lineage and the sweep re-check chat-id/owner); every reader looks the record
+        up under RECORD_KEY.
+        """
+        return {"internal": True, "type": "subagent", "parent_chat_id": rec.parent_chat_id,
+                "parent_message_id": rec.parent_message_id, "delegation_id": rec.run_id,
+                "mode": "background", cls.RECORD_KEY: rec.to_json()}
+
     # --- the reader interface ---------------------------------------------
     def get(self, run_id: str) -> Optional[RunRecord]:
         return self.runs.get(run_id)
@@ -492,7 +505,7 @@ class RunRegistry:
         parent = await fx.chat_meta(parent_chat_id)
         if parent is None or parent[0] != user_id:
             return []
-        idx = parent[1].get("subagent_runs") or {}
+        idx = parent[1].get(self.INDEX_KEY) or {}
         idx = idx if isinstance(idx, dict) else {}
         missing = {run_id: self.entry_chat_id(entry) for run_id, entry in idx.items()
                    if run_id not in self.runs}
@@ -505,7 +518,7 @@ class RunRegistry:
                 owner, meta = child_metas.get(child_id, (None, {}))
                 if not owner or owner != user_id:
                     continue
-                rec = RunRecord.from_json(meta.get("subagent_run") or {})
+                rec = RunRecord.from_json(meta.get(self.RECORD_KEY) or {})
                 if rec is None or rec.parent_chat_id != parent_chat_id:
                     continue
                 self.runs[rec.run_id] = rec
@@ -520,7 +533,7 @@ class RunRegistry:
         rec_json = rec.to_json()
 
         def mutate(meta: dict) -> None:
-            meta["subagent_run"] = rec_json
+            meta[self.RECORD_KEY] = rec_json
         try:
             await fx.update_chat_meta(rec.child_chat_id, mutate)
         except Exception:
@@ -537,13 +550,13 @@ class RunRegistry:
         decides whether a parent-meta failure is fatal (launch) or logged (terminal).
         """
         def mutate(meta: dict) -> None:
-            idx = meta.get("subagent_runs") if isinstance(meta.get("subagent_runs"), dict) else {}
+            idx = meta.get(self.INDEX_KEY) if isinstance(meta.get(self.INDEX_KEY), dict) else {}
             if self.entry_status(idx.get(rec.run_id)) != rec.status:
                 idx[rec.run_id] = self.entry(rec)
             # The parent index entry is deliberately kept: the panel reads a run's terminal
             # status from it, and a poll that lands after the entry is gone keeps showing
             # "running" forever. Entries are small and prune() caps them on every write.
-            meta["subagent_runs"] = self.prune(idx)
+            meta[self.INDEX_KEY] = self.prune(idx)
         await fx.update_chat_meta(rec.parent_chat_id, mutate)
 
     async def register(self, rec: RunRecord, fx, *, propagate_parent: bool = False,
@@ -1080,7 +1093,7 @@ class OpenWebUIEffects:
             rows = (await session.execute(select(Chat.id, Chat.user_id, Chat.meta).where(
                 Chat.meta["internal"].as_boolean().is_(True),
                 Chat.meta["type"].as_string() == "subagent",
-                Chat.meta["subagent_run"]["status"].as_string() == "running"))).all()
+                Chat.meta[RunRegistry.RECORD_KEY]["status"].as_string() == "running"))).all()
         # Lightweight rows: startup_sweep reads .id / .user_id / .meta and nothing else.
         return [types.SimpleNamespace(id=r[0], user_id=r[1], meta=r[2] if isinstance(r[2], dict) else {})
                 for r in rows]
@@ -1172,9 +1185,7 @@ class OpenWebUIEffects:
             "id": rec.child_chat_id, "title": f"Subagent {rec.agent} ({rec.run_id}): {rec.task[:60]}",
             "models": [model_id], "history": {"currentId": am, "messages": {um: user_msg, am: asst_msg}},
             "messages": [{"role": "user", "content": prompt}]}),
-            internal_meta={"internal": True, "type": "subagent", "parent_chat_id": rec.parent_chat_id,
-                           "parent_message_id": rec.parent_message_id, "delegation_id": rec.run_id,
-                           "mode": "background", "subagent_run": rec.to_json()})
+            internal_meta=RunRegistry.child_meta(rec))
         if not chat:
             raise RuntimeError("Open WebUI refused to create the subagent chat")
         return um, am
@@ -1562,7 +1573,7 @@ class Runtime:
             found = await fx.chat_meta(chat_id)  # meta only: this runs on every tool call
             meta = found[1] if found else {}
             if meta.get("internal") is True and meta.get("type") == "subagent":
-                mine = RunRecord.from_json(meta.get("subagent_run") or {})
+                mine = RunRecord.from_json(meta.get(RunRegistry.RECORD_KEY) or {})
                 # A fork or an import copies meta verbatim. Only the chat a run was created in, owned by the
                 # run's owner, *is* that run.
                 if mine is not None and (mine.child_chat_id != chat_id or mine.owner_user_id != found[0]):
@@ -1606,7 +1617,7 @@ class Runtime:
         now = self.clock()
         try:
             found = await fx.chat_meta(parent_chat_id)
-            index = (found[1].get("subagent_runs") or {}) if found else {}
+            index = (found[1].get(RunRegistry.INDEX_KEY) or {}) if found else {}
             indexed = set(index) if isinstance(index, dict) else set()
         except Exception:
             indexed = set()
@@ -2130,7 +2141,7 @@ class Runtime:
 
         orphans = []
         for chat in chats:
-            rec = RunRecord.from_json((chat.meta or {}).get("subagent_run") or {})
+            rec = RunRecord.from_json((chat.meta or {}).get(RunRegistry.RECORD_KEY) or {})
             if rec is None or rec.run_id in self.tasks or rec.child_chat_id != chat.id or rec.owner_user_id != chat.user_id:
                 continue
             if await self._alive_elsewhere(rec, fx):
