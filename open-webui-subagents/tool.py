@@ -1585,7 +1585,7 @@ class Runtime:
     # --- read-only views over the registry's tables -------------------------
     # The tables live on the registry; these expose them by reference so the ~30
     # existing sites (self.runs[x] = ..., self.launching.add(...)) keep working without
-    # moving, and a reload adopts the registry whole (see _PER_GENERATION_STATE).
+    # moving, and a reload carries the registry's tables into the new registry (see _runtime).
 
     @property
     def runs(self) -> dict[str, RunRecord]:
@@ -2262,10 +2262,8 @@ Runtime.VERSION = _source_version()
 # that an enumerated allow-list caused when a 17th table was added without
 # being listed: the new runtime silently dropped it and the next access failed.
 _PER_GENERATION_STATE = frozenset({"clock", "limits", "ticking", "liveness_task"})
-# The read-only @property names that delegate to the registry's tables. These are
-# NOT set by the adoption loop; the adopt_tables bridge (below) handles them for
-# pre-registry runtimes. A post-registry runtime's registry is adopted whole,
-# so its tables are already in place.
+# The read-only @property names that delegate to the registry's tables: not settable,
+# so the adoption loop skips them; the registry's tables are carried separately (below).
 _REGISTRY_DELEGATIONS = frozenset({"runs", "tasks", "effects", "locks", "launching"})
 
 
@@ -2288,13 +2286,24 @@ def _runtime() -> Runtime:
         # per-generation state is adopted by reference. A 17th table added in a
         # future commit is adopted automatically — no enumeration to update.
         for name, value in vars(old).items():
-            if name not in _PER_GENERATION_STATE and name not in _REGISTRY_DELEGATIONS:
+            if name not in _PER_GENERATION_STATE and name not in _REGISTRY_DELEGATIONS \
+                    and name != "registry":
                 setattr(rt, name, value)
-        # A runtime built before the registry landed keeps the five tables as plain
-        # attributes; bridge them into the new registry by reference so in-flight turns
-        # finish in the old code and write into the containers the new code reads.
-        if getattr(old, "registry", None) is None:
+        old_registry = getattr(old, "registry", None)
+        if old_registry is None:
+            # A runtime built before the registry landed keeps the five tables as plain
+            # attributes; bridge them into the new registry by reference so in-flight turns
+            # finish in the old code and write into the containers the new code reads.
             rt.registry.adopt_tables(old.runs, old.tasks, old.effects, old.locks, old.launching)
+        else:
+            # The registry object itself is NOT adopted: it is an instance of the OLD
+            # generation's class, so its methods are stale (an old register() that does not
+            # allocate run ids would break this generation's spawn). The new runtime keeps
+            # its own new-class registry and takes the old one's tables by reference —
+            # structurally, so a table added to the registry later is carried too.
+            for name, value in vars(old_registry).items():
+                if name != "_rt":
+                    setattr(rt.registry, name, value)
         task = getattr(old, "liveness_task", None)
         if task is not None and not task.done():
             task.cancel()

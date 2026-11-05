@@ -2135,9 +2135,16 @@ async def scenario_reload_adopts_state():
         # four, and the adopted set is the rest (verified by AST). A pin that derived the
         # list from the thing it tests would pass by measuring nothing.
         deny = frozenset({"clock", "limits", "ticking", "liveness_task"})
-        dropped = [n for n in vars(rt1) if n not in deny and getattr(rt2, n) is not getattr(rt1, n)]
+        # The registry OBJECT is deliberately not carried (its class is the old
+        # generation's — see scenario_reload_does_not_keep_the_old_registry_class);
+        # every one of its tables is, by reference, so the identity check moves one
+        # level down: each registry table, and each other runtime table.
+        dropped = [n for n in vars(rt1) if n not in deny and n != "registry"
+                   and getattr(rt2, n) is not getattr(rt1, n)]
+        dropped += [f"registry.{n}" for n in vars(rt1.registry) if n != "_rt"
+                    and getattr(rt2.registry, n) is not getattr(rt1.registry, n)]
         check("reload: every state table survives a reload as the same object",
-              not dropped, dropped)
+              not dropped and len(vars(rt1.registry)) > 1, dropped)
         check("reload: the old liveness loop is cancelled on reload", rt1.liveness_task.cancelled())
         check("reload: the reloaded runtime is installed on the shared registry", reg.runtime is rt2)
         # The deny-list direction: the four non-adopted names must be FRESH on the new
@@ -2226,6 +2233,53 @@ async def scenario_spawn_reservation_window():
           and "researcher" in out.names and "healthcheck" not in out.names, out)
 
 
+async def scenario_reload_does_not_keep_the_old_registry_class():
+    """A reload must not adopt the old generation's RunRegistry OBJECT: its methods are
+    the old class's. Stand-in: the old registry is an instance of a subclass whose
+    register() is the pre-step-10 one (it never allocates a run id). After the reload the
+    new runtime's registry must be this generation's class, carry the old tables by
+    reference, and a spawn must get a real id."""
+    old_version = T.Runtime.VERSION
+
+    class _OldRegistry(T.RunRegistry):
+        async def register(self, rec, fx, **kw):   # the old generation: no id allocation
+            await self._save(rec, fx)
+
+    class _OldRuntime(T.Runtime):
+        VERSION = old_version
+
+    rt1 = _OldRuntime()
+    rt1.limits = T.Limits(liveness_seconds=3600, stall_seconds=3600)
+    old_reg = _OldRegistry(rt1)
+    old_reg.runs["sub-0dd0"] = T.RunRecord(run_id="sub-0dd0", agent="researcher", model_id="subagent-researcher",
+                                           task="t", owner_user_id="u1", parent_chat_id="other",
+                                           parent_message_id=None, child_chat_id="child-old", lineage=[],
+                                           status="done", started_at=1.0, finished_at=2.0)
+    rt1.registry = old_reg
+    _, fx = fresh(answer("<result>x</result>"))
+    reg = T.shared_registry()
+    orig_runtime = getattr(reg, "runtime", None)
+    try:
+        reg.runtime = rt1
+        T.Runtime.VERSION = "pin: cross-generation reload"
+        rt2 = T._runtime()
+        rt2.limits = T.Limits(liveness_seconds=3600, stall_seconds=3600)
+        rt2.ledger.window = 0.05
+        check("reload: the new runtime's registry is this generation's class, not the old object",
+              type(rt2.registry) is T.RunRegistry and rt2.registry is not old_reg
+              and rt2.registry._rt is rt2, type(rt2.registry))
+        check("reload: the old registry's tables are carried by reference",
+              rt2.runs is old_reg.runs and rt2.tasks is old_reg.tasks and rt2.launching is old_reg.launching
+              and rt2.locks is old_reg.locks and rt2.effects is old_reg.effects, list(rt2.runs))
+        rec, err = await spawn(rt2, fx)
+        check("reload: a spawn after a cross-generation reload gets a real run id",
+              rec is not None and T.RUN_ID_RE.match(rec.run_id) and rec.run_id in rt2.runs, (err, rec and rec.run_id))
+        await settle(rt2, fx)
+    finally:
+        T.Runtime.VERSION = old_version
+        reg.runtime = orig_runtime
+
+
 async def main():
     for s in [scenario_basic, scenario_fanout, scenario_nudge_and_continue, scenario_nudge_ignored_salvage, scenario_fallback,
               scenario_terminal_inheritance, scenario_terminal_default_threaded, scenario_terminal_healthcheck_inherits,
@@ -2253,7 +2307,8 @@ async def main():
               scenario_wake_timeout_keeps_one_task_and_no_stray_exception,
               scenario_sweep_not_awaited_inline, scenario_viewer_one_request_per_tick,
               scenario_valves_apply_on_next_call, scenario_spawn_reservation_window,
-              scenario_reload_bridges_pre_registry_tables, scenario_reload_adopts_state]:
+              scenario_reload_bridges_pre_registry_tables, scenario_reload_adopts_state,
+              scenario_reload_does_not_keep_the_old_registry_class]:
         print(f"--- {s.__name__}")
         try:
             await asyncio.wait_for(s(), 20)
