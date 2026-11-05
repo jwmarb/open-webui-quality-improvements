@@ -1505,6 +1505,28 @@ async def scenario_registry_reads_through_interface():
           len(runs) == 2 and rec.run_id in ids and "sub-aaaa" in ids, ids)
 
 
+async def scenario_registry_keep_policy_note_only():
+    """The keep-policy rewrites the parent entry only on absence or status change — a
+    note-only change (same status, new report) must leave the stored entry untouched,
+    so a mid-run report never costs a parent-meta row rewrite. The child record is
+    still saved (the record drives the run); only the parent entry is kept."""
+    rt, fx = fresh(answer("<result>x</result>"))
+    rec, _ = await spawn(rt, fx)
+    await settle(rt, fx)  # run is terminal ("done"); the entry is too
+    entry = fx.chats["parent"].meta["subagent_runs"][rec.run_id]
+    before = dict(entry)
+    live = rt.runs[rec.run_id]
+    live.reports.append({"at": rt.clock(), "message": "a different status line"})  # note-only: status stays "done"
+    await rt.registry.register(live, fx)
+    kept = fx.chats["parent"].meta["subagent_runs"].get(rec.run_id)
+    check("keep-policy: a note-only change leaves the parent entry untouched",
+          kept == before and kept.get("status") == "done", {"before": before, "after": kept})
+    check("keep-policy: the note-only change still saved the child record",
+          any("a different status line" == str(r.get("message")) for r in live.reports)
+          and fx.chats[rec.child_chat_id].meta["subagent_run"]["status"] == "done",
+          fx.chats[rec.child_chat_id].meta["subagent_run"].get("status"))
+
+
 async def scenario_registry_register_persistence():
     """register is one verb for 'remember this run': it owns the cap, the keep-policy,
     and both failure modes (the child write always swallows; the parent write propagates
@@ -1582,8 +1604,8 @@ async def scenario_registry_transition_is_one_call():
 
     # 3. A transition onto an already-terminal record is a no-op, not a status overwrite.
     rec3, _ = await spawn(rt, fx)
-    await rt.registry.transition(rec3.run_id, "failed", cause="launch-failed", label=None)
-    ok3 = await rt.registry.transition(rec3.run_id, "failed", cause="launch-failed", label=None)
+    await rt.registry.transition(rec3.run_id, "failed", cause="launch-failed", write_parent=False)
+    ok3 = await rt.registry.transition(rec3.run_id, "failed", cause="launch-failed", write_parent=False)
     check("transition: a launch-failed move on an already-terminal record is a no-op",
           ok3 is False and rec3.status == "failed", (ok3, rec3.status))
 
@@ -1975,6 +1997,7 @@ async def main():
               scenario_install_uninstall_roundtrip,
               scenario_no_blob_reads_on_meta_paths, scenario_legacy_index_entries_still_work,
               scenario_registry_reads_through_interface, scenario_registry_register_persistence,
+              scenario_registry_keep_policy_note_only,
               scenario_registry_transition_is_one_call,
               scenario_index_status_and_pruning, scenario_cheap_transcript_reads,
               scenario_agent_cache, scenario_wake_single_flight,

@@ -514,7 +514,7 @@ class RunRegistry:
         return sorted(out, key=lambda r: r.started_at)
 
     # --- the write path -----------------------------------------------------
-    async def save(self, rec: RunRecord, fx) -> None:
+    async def _save(self, rec: RunRecord, fx) -> None:
         """Persist the child record. Always swallows: the in-memory record still
         drives the run, so a persistence hiccup is logged, not fatal."""
         rec_json = rec.to_json()
@@ -546,10 +546,27 @@ class RunRegistry:
             meta["subagent_runs"] = self.prune(idx)
         await fx.update_chat_meta(rec.parent_chat_id, mutate)
 
-    async def register(self, rec: RunRecord, fx) -> None:
-        """Remember this run: persist its child record, then refresh its parent entry."""
-        await self.save(rec, fx)
-        await self._index_write(rec, fx)
+    async def register(self, rec: RunRecord, fx, *, propagate_parent: bool = False,
+                       log_label: Optional[str] = None) -> None:
+        """Remember this run: persist its child record, then refresh its parent entry.
+
+        The child write always swallows (the in-memory record still drives the run).
+        The parent entry write is swallowed by default — a mid-run report must not
+        fail on a parent-meta hiccup — and propagates only when ``propagate_parent``
+        is set (the launch: the index write is the one that fails it). ``log_label``
+        names the failure in the log (the terminal and cancellation paths); without
+        it the generic save message is used.
+        """
+        await self._save(rec, fx)
+        try:
+            await self._index_write(rec, fx)
+        except Exception:
+            if propagate_parent:
+                raise
+            if log_label is not None:
+                log.exception("subagents: could not record %s of %s in its parent", log_label, rec.run_id)
+            else:
+                log.exception("subagents: saving run %s failed (in-memory record still drives it)", rec.run_id)
 
     @classmethod
     def transition_status(cls, rec: RunRecord, to: str, now: float, *, cause: Optional[str] = None) -> bool:
@@ -569,13 +586,14 @@ class RunRegistry:
         return True
 
     async def transition(self, run_id: str, status: str, *, cause: Optional[str] = None,
-                         fx=None, label: Optional[str] = "the terminal state") -> bool:
+                         fx=None, write_parent: bool = True,
+                         log_label: str = "the terminal state") -> bool:
         """'This run is now status': one call that writes the status and both persistence
         halves. Returns False (and changes nothing) for illegal moves. On a legal move it
-        persists the child record (always swallowed) and, when label is not None, the
-        parent entry (caught and logged with the label). label=None skips the parent
-        write (the launch-failed path: the launch's own index write is the one that
-        fails it)."""
+        persists the child record (always swallowed) and, when ``write_parent`` is set,
+        the parent entry (caught and logged with ``log_label``). ``write_parent=False``
+        skips the parent write (the launch-failed path: the launch's own index write is
+        the one that fails it)."""
         rec = self.runs.get(run_id)
         if rec is None:
             return False
@@ -584,13 +602,21 @@ class RunRegistry:
         fxe = fx if fx is not None else (self.effects.get(run_id) or next(iter(self.effects.values()), None))
         if fxe is None:
             return True
-        await self.save(rec, fxe)
-        if label is not None:
-            try:
-                await self._index_write(rec, fxe)
-            except Exception:
-                log.exception("subagents: could not record %s of %s in its parent", label, run_id)
+        if write_parent:
+            await self.register(rec, fxe, log_label=log_label)
+        else:
+            await self._save(rec, fxe)
         return True
+    def adopt_tables(self, runs, tasks, effects, locks, launching) -> None:
+        """Bridge the five tables from a pre-registry runtime by reference, so a reload
+        that installs this code onto an old Runtime keeps the in-flight runs: the old
+        ``_drive`` coroutines keep writing into the same containers the new registry
+        now reads through."""
+        self._runs = runs
+        self._tasks = tasks
+        self._effects = effects
+        self._locks = locks
+        self._launching = launching
 
 
 # --- rendering --------------------------------------------------------------
@@ -1111,8 +1137,15 @@ class OpenWebUIEffects:
                 select(Chat.meta).where(Chat.id == chat_id).with_for_update())).one_or_none()
             if current is None:
                 return False
-            new_meta = dict(current[0] or {})  # shallow copy: only a reassignment is written
+            current_meta = current[0] if isinstance(current[0], dict) else {}
+            try:
+                before = copy.deepcopy(current_meta)  # mutate may edit nested dicts in place
+            except Exception:
+                before = None                        # cannot compare: write unconditionally
+            new_meta = dict(current_meta)
             mutate(new_meta)
+            if before is not None and new_meta == before:
+                return True  # unchanged: the keep-policy wrote nothing, no row rewrite
             await session.execute(update(Chat).where(Chat.id == chat_id).values(meta=new_meta))
             await session.commit()
         return True
@@ -1587,12 +1620,12 @@ class Runtime:
             if parent_chat_id not in self.snapshots or snapshot:
                 self.snapshots[parent_chat_id] = snapshot
             um, am = await fx.create_child_chat(rec, prompt, chain[0])
-            await self.registry.register(rec, fx)
+            await self.registry.register(rec, fx, propagate_parent=True)
             self.tasks[rec.run_id] = await fx.start_task(
                 rec.child_chat_id, self._drive(rec, agent, fx, um, am, [{"role": "user", "content": prompt}]))
         except Exception as exc:
             rec.error = str(exc)
-            await self.registry.transition(rec.run_id, "failed", cause="launch-failed", label=None)
+            await self.registry.transition(rec.run_id, "failed", cause="launch-failed", fx=fx, write_parent=False)
             return None, f"failed to launch the subagent: {exc}"
         finally:
             self.launching.discard(rec.run_id)
@@ -1651,7 +1684,7 @@ class Runtime:
         except asyncio.CancelledError:
             if rec.status == "running" and rec.cause != "interrupted":
                 # stop_item_tasks without our cancel(): e.g. the user pressed stop in the child chat.
-                await self.registry.transition(rec.run_id, "cancelled", cause="stopped", label="the cancellation")
+                await self.registry.transition(rec.run_id, "cancelled", cause="stopped", fx=fx, log_label="the cancellation")
                 self._enqueue(rec, "done")
             raise
         except Exception as exc:
@@ -1727,14 +1760,17 @@ class Runtime:
         reports = [r["message"] for r in rec.reports if not r.get("system")]
         result = extract_run_result(texts, reports, agent_prompt, last_truncated)
         rec.answered, rec.result, rec.salvaged_from = result.answered, result.text or None, result.salvaged_from
-        if not await self.registry.transition(rec.run_id, status, cause=cause, label="the terminal state"):
+        if not self.registry.transition_status(rec, status, self.clock(), cause=cause):
             return
         # From here the run is terminal; a cancel (interrupt/stop racing the end of a turn) must not skip its
         # briefing. Finish the bookkeeping in a shielded task.
         await asyncio.shield(asyncio.ensure_future(self._after_terminal(rec, fx, status)))
 
     async def _after_terminal(self, rec: RunRecord, fx, status: str) -> None:
-
+        # The persistence lives here, inside the shield: a cancel racing the end of a
+        # turn must not drop the briefing, so the parent write is not a separate await
+        # in _finish. register's parent write is caught+logged (terminal-state label).
+        await self.registry.register(rec, fx, log_label="the terminal state")
         if (not rec.answered and status in ("done", "failed") and self.limits.health_checks
                 and rec.agent != HEALTHCHECK_AGENT and not rec.health_check_of):
             try:
@@ -1941,7 +1977,7 @@ class Runtime:
 
     async def cancel(self, rec: RunRecord, fx) -> str:
         async with self.lock(f"run:{rec.run_id}"):
-            if not await self.registry.transition(rec.run_id, "cancelled", cause="cancelled by caller", label="the cancellation"):
+            if not await self.registry.transition(rec.run_id, "cancelled", cause="cancelled by caller", fx=fx, log_label="the cancellation"):
                 return f"{rec.run_id} is already {rec.status}."
 
             await fx.stop_child(rec.child_chat_id)
@@ -2163,6 +2199,11 @@ def _runtime() -> Runtime:
         for name in _ADOPTED_STATE:
             if hasattr(old, name):
                 setattr(rt, name, getattr(old, name))
+        # A runtime built before the registry landed keeps the five tables as plain
+        # attributes; bridge them into the new registry by reference so in-flight turns
+        # finish in the old code and write into the containers the new code reads.
+        if not hasattr(old, "registry"):
+            rt.registry.adopt_tables(old.runs, old.tasks, old.effects, old.locks, old.launching)
         task = getattr(old, "liveness_task", None)
         if task is not None and not task.done():
             task.cancel()
