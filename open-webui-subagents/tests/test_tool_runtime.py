@@ -1781,9 +1781,10 @@ async def scenario_viewer_one_request_per_tick():
 async def scenario_reload_adopts_state():
     """Pin the reload adoption contract: a re-exec with new code must adopt the old
     runtime's state tables by reference, stop its liveness loop, and install itself on
-    the shared registry. FIRST execution of _runtime() in any test — no earlier test
-    touches _runtime, _ADOPTED_STATE, Runtime.VERSION, or liveness_task, so the reload
-    path had never run offline."""
+    the shared registry. First test to execute _runtime()'s reload/adoption branch:
+    the suite reaches _runtime() via Tools._rt_for in the Tools-driven scenarios, but
+    only ever the same-VERSION early return — no test flips Runtime.VERSION, so the
+    branch that adopts state from an old runtime had never run offline."""
     old_version = T.Runtime.VERSION
 
     class _OldRuntime(T.Runtime):
@@ -1801,7 +1802,7 @@ async def scenario_reload_adopts_state():
     rt1.locks["pin"] = rt1.lock("pin")
     rt1.flush_tasks["sub-pin"] = object()
     rt1.hc_in_flight.add("sub-pin")
-    rt1.swept = True
+    rt1.swept = True  # the one scalar in the compared set: True vs the fresh default False is what makes the identity check load-bearing
     rt1.wakeups["parent"] = asyncio.Event()
     rt1.wake_failures["parent"] = 1
     rt1.pending_wakes["parent"] = ("u1", 0.0, object())
@@ -1810,11 +1811,12 @@ async def scenario_reload_adopts_state():
     rt1.wake_again.add("parent")
     rt1.sweep_task = asyncio.ensure_future(asyncio.sleep(0.5))
     rt1.liveness_task = asyncio.ensure_future(asyncio.sleep(0.5))
+    rt1.ticking = True  # a reload mid-tick: tick() short-circuits on a stale True, and the flag never clears on the new runtime
     reg = T.shared_registry()
     orig_runtime = getattr(reg, "runtime", None)
-    reg.runtime = rt1
-    T.Runtime.VERSION = "pin: the reloaded code"
     try:
+        reg.runtime = rt1
+        T.Runtime.VERSION = "pin: the reloaded code"
         rt2 = T._runtime()
         await asyncio.sleep(0.01)  # let the cancelled liveness task process the cancellation
         # The deny-list is the literal complement of tool.py's _ADOPTED_STATE, not a read of
@@ -1827,6 +1829,13 @@ async def scenario_reload_adopts_state():
               not dropped, dropped)
         check("reload: the old liveness loop is cancelled on reload", rt1.liveness_task.cancelled())
         check("reload: the reloaded runtime is installed on the shared registry", reg.runtime is rt2)
+        # The deny-list direction: the four non-adopted names must be FRESH on the new
+        # runtime, not carried over. ticking is asserted through its flipped sentinel
+        # (a mid-tick reload) — the denied name with no recovery path; liveness_task and
+        # limits against their fresh defaults. clock is the default callable on both
+        # sides (time.time), so an identity check would be vacuous.
+        check("reload: the non-adopted state is fresh on the new runtime, not carried over",
+              rt2.ticking is False and rt2.liveness_task is None and rt2.limits is not rt1.limits)
     finally:
         for t in (rt1.liveness_task, rt1.sweep_task):
             if t is not None and not t.done():
