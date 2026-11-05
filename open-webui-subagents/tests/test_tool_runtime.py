@@ -2102,6 +2102,9 @@ async def scenario_reload_adopts_state():
     rt1.sweep_task = asyncio.ensure_future(asyncio.sleep(0.5))
     rt1.liveness_task = asyncio.ensure_future(asyncio.sleep(0.5))
     rt1.ticking = True  # a reload mid-tick: tick() short-circuits on a stale True, and the flag never clears on the new runtime
+    # A table added AFTER the original test was written: structural adoption
+    # iterates vars(old), so this is adopted without any enumeration update.
+    rt1.seventeenth_table = {"future": "table"}
     reg = T.shared_registry()
     orig_runtime = getattr(reg, "runtime", None)
     try:
@@ -2109,10 +2112,10 @@ async def scenario_reload_adopts_state():
         T.Runtime.VERSION = "pin: the reloaded code"
         rt2 = T._runtime()
         await asyncio.sleep(0.01)  # let the cancelled liveness task process the cancellation
-        # The deny-list is the literal complement of tool.py's _ADOPTED_STATE, not a read of
-        # it: __init__ sets 20 attributes, _ADOPTED_STATE enumerates 16, and the four omitted
-        # are exactly these (verified by AST). A pin that derived the list from the thing it
-        # tests would pass by measuring nothing.
+        # The deny-list is the literal complement of tool.py's _PER_GENERATION_STATE,
+        # not a read of it: __init__ sets 20 attributes, _PER_GENERATION_STATE enumerates
+        # four, and the adopted set is the rest (verified by AST). A pin that derived the
+        # list from the thing it tests would pass by measuring nothing.
         deny = frozenset({"clock", "limits", "ticking", "liveness_task"})
         dropped = [n for n in vars(rt1) if n not in deny and getattr(rt2, n) is not getattr(rt1, n)]
         check("reload: every state table survives a reload as the same object",
@@ -2126,6 +2129,13 @@ async def scenario_reload_adopts_state():
         # sides (time.time), so an identity check would be vacuous.
         check("reload: the non-adopted state is fresh on the new runtime, not carried over",
               rt2.ticking is False and rt2.liveness_task is None and rt2.limits is not rt1.limits)
+        # Structural adoption: a table added AFTER this test was written is still
+        # adopted, because the adoption loop iterates vars(old) rather than an
+        # enumerated allow-list. This is the check that fails the moment someone
+        # re-introduces an enumeration.
+        check("reload: a table added after this test was written is still adopted",
+              getattr(rt2, "seventeenth_table", None) is rt1.seventeenth_table,
+              getattr(rt2, "seventeenth_table", "absent"))
     finally:
         for t in (rt1.liveness_task, rt1.sweep_task):
             if t is not None and not t.done():
