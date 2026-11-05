@@ -2135,6 +2135,26 @@ async def scenario_reload_adopts_state():
 
 
 
+async def scenario_valves_apply_on_next_call():
+    """Tools._rt rebuilds Limits from self.valves on every call, so a valve
+    edit lands on the next call with no reload. Green on arrival: this is a
+    pin, not a feature — it restates present fact so that a future change to
+    Limits-at-construction (which would make a valve edit need a reload) fails
+    this test instead of silently changing behaviour."""
+    rt, fx = fresh(answer("<result>x</result>"))
+    tools = T.Tools()
+    with tools_over(rt, fx):
+        rt1 = tools._rt()
+        check("valves: the first call rebuilds Limits from the valves",
+              rt1.limits.max_concurrent == tools.valves.max_concurrent
+              and rt1.limits.max_turns == tools.valves.max_turns,
+              (rt1.limits.max_concurrent, tools.valves.max_concurrent))
+        tools.valves.max_concurrent = 3
+        rt2 = tools._rt()
+        check("valves: a valve edit lands on the next call with no reload",
+              rt2.limits.max_concurrent == 3 and rt2 is rt1,
+              (rt2.limits.max_concurrent, rt2 is rt1))
+
 
 async def main():
     for s in [scenario_basic, scenario_fanout, scenario_nudge_and_continue, scenario_nudge_ignored_salvage, scenario_fallback,
@@ -2162,6 +2182,7 @@ async def main():
               scenario_agent_cache, scenario_wake_single_flight,
               scenario_wake_timeout_keeps_one_task_and_no_stray_exception,
               scenario_sweep_not_awaited_inline, scenario_viewer_one_request_per_tick,
+              scenario_valves_apply_on_next_call,
               scenario_reload_bridges_pre_registry_tables, scenario_reload_adopts_state]:
         print(f"--- {s.__name__}")
         try:
