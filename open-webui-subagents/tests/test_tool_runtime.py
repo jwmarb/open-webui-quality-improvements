@@ -1889,6 +1889,61 @@ async def scenario_viewer_one_request_per_tick():
     check("viewer: one request in flight, pauses when hidden, clamps the interval, backs off on errors",
           "if(busy) return true" in js and "document.hidden" in js and "visibilitychange" in js
           and "Math.max(3, data.refresh" in js and "gap = Math.min(60000" in js)
+    # The registry-side moments run with or without node: the absolute expectation below
+    # is pure Python and must not depend on the JS harness being available.
+    now_x = 2000.0
+    xrecs = {
+        rid: T.RunRecord(run_id=rid, agent="researcher", model_id="subagent-researcher",
+                         task=f"task {rid}", owner_user_id="u1", parent_chat_id="parent-x",
+                         parent_message_id="a0", child_chat_id=f"child-{rid}", lineage=[],
+                         started_at=100.0 + i)
+        for i, rid in enumerate(("sub-1111", "sub-2222", "sub-3333", "sub-4444"))
+    }
+    rt_x, fx_x = fresh(answer("<result>x</result>"))
+    rt_x.runs.update(xrecs)
+    for rid in xrecs:
+        rt_x.effects[rid] = fx_x   # as spawn does: prune() acts with the run's own effects
+    fx_x.add_parent("parent-x")
+    # Child chats carry the record meta so for_parent's rehydrate read is
+    # genuinely exercised once the in-memory runs are cleared below.
+    for rid, rec in xrecs.items():
+        fx_x.host.add_chat(f"child-{rid}", "u1", meta=T.RunRegistry.child_meta(rec))
+
+    async def py_vector():
+        runs = await rt_x.registry.for_parent("parent-x", "u1", fx_x)
+        return [row["status"] for row in T.RunRegistry.projection(runs, now_x)]
+
+    # Moment 1: spawn — the registry's write path (register) produces the
+    # index entries in the stored parent meta.
+    for rid, rec in xrecs.items():
+        await rt_x.registry.register(rec, fx_x)
+    stored = fx_x.chats["parent-x"].meta[T.RunRegistry.INDEX_KEY]
+    vecs = {"spawn": await py_vector()}
+    js_metas = {"spawn": json.dumps(stored)}
+
+    # Moment 2: two done — transition writes the status + index entry.
+    for rid in ("sub-1111", "sub-2222"):
+        await rt_x.registry.transition(rid, "done", fx=fx_x)
+    stored = fx_x.chats["parent-x"].meta[T.RunRegistry.INDEX_KEY]
+    vecs["two_done"] = await py_vector()
+    js_metas["two_done"] = json.dumps(stored)
+
+    # Moment 3: all done + briefed + pruned — the keep-policy moment.
+    for rid in ("sub-3333", "sub-4444"):
+        await rt_x.registry.transition(rid, "done", fx=fx_x)
+    rt_x.ledger.mark_briefed(list(xrecs))
+    rt_x.prune()   # process-local state (tasks/effects/wakeups/locks) drops; the index entries stay
+    await asyncio.sleep(0.05)   # let any write prune() scheduled land before the stored meta is read
+    # Clear the in-memory runs so for_parent rehydrates from the child record metas.
+    rt_x.runs.clear()
+    stored = fx_x.chats["parent-x"].meta[T.RunRegistry.INDEX_KEY]
+    vecs["all_done_pruned"] = await py_vector()
+    js_metas["all_done_pruned"] = json.dumps(stored)
+
+    # Absolute expectation: the keep-policy moment projects done four times.
+    check("viewer: the briefed-and-pruned moment projects done four times (the absolute expectation)",
+          vecs["all_done_pruned"] == ["done", "done", "done", "done"],
+          vecs["all_done_pruned"])
     node = shutil.which("node")
     if node:
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
@@ -1943,52 +1998,6 @@ async def scenario_viewer_one_request_per_tick():
         # degrades a running row to "unknown" while the Python projection still
         # reads "done" from the record — a real asymmetry, pinned by the separate
         # check above.
-        now_x = 2000.0
-        xrecs = {
-            rid: T.RunRecord(run_id=rid, agent="researcher", model_id="subagent-researcher",
-                             task=f"task {rid}", owner_user_id="u1", parent_chat_id="parent-x",
-                             parent_message_id="a0", child_chat_id=f"child-{rid}", lineage=[],
-                             started_at=100.0 + i)
-            for i, rid in enumerate(("sub-1111", "sub-2222", "sub-3333", "sub-4444"))
-        }
-        rt_x, fx_x = fresh(answer("<result>x</result>"))
-        rt_x.runs.update(xrecs)
-        fx_x.add_parent("parent-x")
-        # Child chats carry the record meta so for_parent's rehydrate read is
-        # genuinely exercised once the in-memory runs are cleared below.
-        for rid, rec in xrecs.items():
-            fx_x.host.add_chat(f"child-{rid}", "u1", meta=T.RunRegistry.child_meta(rec))
-
-        async def py_vector():
-            runs = await rt_x.registry.for_parent("parent-x", "u1", fx_x)
-            return [row["status"] for row in T.RunRegistry.projection(runs, now_x)]
-
-        # Moment 1: spawn — the registry's write path (register) produces the
-        # index entries in the stored parent meta.
-        for rid, rec in xrecs.items():
-            await rt_x.registry.register(rec, fx_x)
-        stored = fx_x.chats["parent-x"].meta[T.RunRegistry.INDEX_KEY]
-        vecs = {"spawn": await py_vector()}
-        js_metas = {"spawn": json.dumps(stored)}
-
-        # Moment 2: two done — transition writes the status + index entry.
-        for rid in ("sub-1111", "sub-2222"):
-            await rt_x.registry.transition(rid, "done", fx=fx_x)
-        stored = fx_x.chats["parent-x"].meta[T.RunRegistry.INDEX_KEY]
-        vecs["two_done"] = await py_vector()
-        js_metas["two_done"] = json.dumps(stored)
-
-        # Moment 3: all done + briefed + pruned — the keep-policy moment.
-        for rid in ("sub-3333", "sub-4444"):
-            await rt_x.registry.transition(rid, "done", fx=fx_x)
-        rt_x.ledger.mark_briefed(list(xrecs))
-        rt_x.prune()   # process-local state (tasks/effects/wakeups/locks) drops; the index entries stay
-        # Clear the in-memory runs so for_parent rehydrates from the child record metas.
-        rt_x.runs.clear()
-        stored = fx_x.chats["parent-x"].meta[T.RunRegistry.INDEX_KEY]
-        vecs["all_done_pruned"] = await py_vector()
-        js_metas["all_done_pruned"] = json.dumps(stored)
-
         seed = T.RunRegistry.projection(list(xrecs.values()), now_x)
         harness2 = (
             "var data = {parent:'parent-x', refresh:3, at:2000, runs:" + json.dumps(seed) + "};\n"
@@ -2015,13 +2024,9 @@ async def scenario_viewer_one_request_per_tick():
               and got_x.get("two_done") == ",".join(vecs["two_done"])
               and got_x.get("all_done_pruned") == ",".join(vecs["all_done_pruned"]),
               (got_x, {k: ",".join(v) for k, v in vecs.items()}))
-        # Absolute expectation: the keep-policy moment projects done four times.
-        check("viewer: the briefed-and-pruned moment projects done four times (the absolute expectation)",
-              vecs["all_done_pruned"] == ["done", "done", "done", "done"],
-              vecs["all_done_pruned"])
         pathlib.Path(path).unlink(missing_ok=True)
     else:
-        print("(node not installed: viewer JS syntax check, merge behaviour and the cross-language agreement check skipped)")
+        print("(node not installed: viewer JS syntax check, merge behaviour and the cross-language agreement check SKIPPED; the Python-side pruned-projects-done check still ran)")
     # The projection the panel consumes: one row per run, keyed by status and child session.
     # (The index-entry-driven merge behaviour is covered by the node harness above.)
     now = 1000.0
