@@ -206,7 +206,12 @@ async def spawn(rt, fx, agent="researcher", task="Find X", parent="parent", user
         snapshot=kw.get("snapshot", {"model_id": "base"}),
         system_origin=kw.get("system_origin"),
     )
-    return await rt.spawn(fx, request, {"id": user})
+    out = await rt.spawn(fx, request, {"id": user})
+    # (record, "") or (None, the sentence the model would read): the scenarios assert
+    # on the model-facing text, which Tools.refusal_text owns.
+    if isinstance(out, T.DelegationRefused):
+        return None, T.Tools.refusal_text(out)
+    return out, ""
 
 
 async def settle(rt, fx, rounds=60):
@@ -1444,10 +1449,7 @@ async def scenario_no_blob_reads_on_meta_paths():
     await rt.registry.register(rec, fx)   # index + save fused: still meta-only
     fx.host.lock_new_chats = True   # lock any chat created from here on, at creation, so the
                                     # spawn's own reads of the new child are counted
-    rec2, err2 = await rt.spawn(fx, T.DelegationRequest(
-        agent_name="researcher", task="again", context="", model="",
-        parent_chat_id="parent", parent_message_id="a0", snapshot={"model_id": "base"},
-    ), {"id": "u1"})
+    rec2, err2 = await spawn(rt, fx, task="again")
     check("meta-only reads: the extra spawn launched a child", rec2 is not None, err2)
     # The new child was locked at creation, so a blob read of it by the spawn's own code would
     # count; the driver's turn reads it only at settle, after the check below.
@@ -2182,6 +2184,48 @@ async def scenario_valves_apply_on_next_call():
               (rt2.limits.max_concurrent, rt2 is rt1))
 
 
+async def scenario_spawn_reservation_window():
+    """The launch's reservation is atomic and persists nothing. (1) While the launch's
+    first meta write is in flight, the record is already protected by `launching`, so a
+    tick cannot fail it as an orphan. (2) A child-creation failure leaves NO parent entry
+    — the entry is written only once the child chat exists. (3) Runtime returns a
+    refusal CODE, not a sentence: the prose is Tools.refusal_text's."""
+    rt, fx = fresh(answer("<result>x</result>"))
+    gate = asyncio.Event()
+    orig_um = fx.update_chat_meta
+    async def slow_um(chat_id, mutate):
+        await gate.wait()
+        return await orig_um(chat_id, mutate)
+    fx.update_chat_meta = slow_um
+    t = asyncio.ensure_future(spawn(rt, fx))
+    await asyncio.sleep(0.05)
+    rec = next(iter(rt.runs.values()), None)
+    await rt.tick()
+    check("reservation: a tick during the launch's first meta write does not orphan the run",
+          rec is not None and rec.run_id in rt.launching and rec.status == "running",
+          (rec and rec.status, rec and rec.cause, list(rt.launching)))
+    gate.set()
+    fx.update_chat_meta = orig_um
+    await t
+    await settle(rt, fx)
+
+    rt2, fx2 = fresh(answer("<result>x</result>"))
+    async def boom(rec, prompt, model_id):
+        raise RuntimeError("chat create down")
+    fx2.create_child_chat = boom
+    got, err = await spawn(rt2, fx2)
+    idx = fx2.chats["parent"].meta.get(T.RunRegistry.INDEX_KEY) or {}
+    check("reservation: a child-creation failure leaves no parent index entry behind",
+          got is None and "failed to launch the subagent: chat create down" in err and idx == {}, (err, idx))
+
+    out = await rt2.spawn(fx2, T.DelegationRequest(agent_name="nope", task="t", context="", model="",
+                                                   parent_chat_id="parent", parent_message_id="a0",
+                                                   snapshot={}), {"id": "u1"})
+    check("refusal: Runtime returns a code and its data, not model-facing prose",
+          isinstance(out, T.DelegationRefused) and out.reason == "unknown-agent" and out.detail == "nope"
+          and "researcher" in out.names and "healthcheck" not in out.names, out)
+
+
 async def main():
     for s in [scenario_basic, scenario_fanout, scenario_nudge_and_continue, scenario_nudge_ignored_salvage, scenario_fallback,
               scenario_terminal_inheritance, scenario_terminal_default_threaded, scenario_terminal_healthcheck_inherits,
@@ -2208,7 +2252,7 @@ async def main():
               scenario_agent_cache, scenario_wake_single_flight,
               scenario_wake_timeout_keeps_one_task_and_no_stray_exception,
               scenario_sweep_not_awaited_inline, scenario_viewer_one_request_per_tick,
-              scenario_valves_apply_on_next_call,
+              scenario_valves_apply_on_next_call, scenario_spawn_reservation_window,
               scenario_reload_bridges_pre_registry_tables, scenario_reload_adopts_state]:
         print(f"--- {s.__name__}")
         try:
