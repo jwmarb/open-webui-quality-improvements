@@ -1912,6 +1912,42 @@ async def scenario_registry_transition_is_one_call():
           ok3 is False and rec3.status == "failed", (ok3, rec3.status))
 
 
+async def scenario_registry_launch_verbs():
+    """The registry owns its launching set and its per-run tables: begin_launch /
+    end_launch / is_launching are the only verbs on the set (end_launch on an
+    absent id is a no-op), and forget() is the prune half — it drops the run's
+    task, effects binding and both lock entries, keeping the record table.
+    (Guarded: the verbs land in step 4.)"""
+    if not hasattr(T.RunRegistry, "begin_launch"):
+        check("launch verbs: RunRegistry.begin_launch exists", False, "no begin_launch on RunRegistry")
+        return
+    rt, fx = fresh(answer("<result>x</result>"))
+    reg = rt.registry
+    check("launch verbs: a fresh registry launches nothing", reg.is_launching("sub-0001") is False)
+    reg.begin_launch("sub-0001")
+    check("launch verbs: begin_launch marks the run launching (visible on the read-only property)",
+          reg.is_launching("sub-0001") is True and "sub-0001" in rt.launching, list(rt.launching))
+    reg.end_launch("sub-0001")
+    check("launch verbs: end_launch clears it", reg.is_launching("sub-0001") is False and "sub-0001" not in rt.launching)
+    reg.end_launch("sub-9999")
+    check("launch verbs: end_launch on an absent id is a no-op", reg.is_launching("sub-9999") is False)
+    rec = T.RunRecord(run_id="sub-0002", agent="researcher", model_id="subagent-researcher", task="t",
+                      owner_user_id="u1", parent_chat_id="parent", parent_message_id="a0",
+                      child_chat_id="child-x", lineage=[])
+    reg.runs["sub-0002"] = rec
+    reg.tasks["sub-0002"] = object()
+    reg.effects["sub-0002"] = fx
+    reg.locks["sub-0002"] = asyncio.Lock()
+    reg.locks["run:sub-0002"] = asyncio.Lock()
+    reg.forget("sub-0002")
+    check("launch verbs: forget() drops the task, the effects binding and both lock entries",
+          "sub-0002" not in reg.tasks and "sub-0002" not in reg.effects
+          and "sub-0002" not in reg.locks and "run:sub-0002" not in reg.locks,
+          (list(reg.tasks), list(reg.effects), list(reg.locks)))
+    check("launch verbs: forget() keeps the record table (the record stays on disk)",
+          reg.runs.get("sub-0002") is rec)
+
+
 async def scenario_child_record_key_is_one_home():
     """The persisted child record is named once (RunRegistry.RECORD_KEY), produced once
     (RunRegistry.child_meta), and every reader — the startup sweep included — looks it
@@ -2633,6 +2669,7 @@ async def main():
               scenario_registry_keep_policy_note_only,
               scenario_registry_transition_is_one_call,
               scenario_child_record_key_is_one_home,
+              scenario_registry_launch_verbs,
               scenario_index_status_and_pruning, scenario_cheap_transcript_reads,
               scenario_agent_cache, scenario_wake_single_flight,
               scenario_wake_timeout_keeps_one_task_and_no_stray_exception,

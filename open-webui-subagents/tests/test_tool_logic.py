@@ -343,6 +343,16 @@ um_am_sites = ([n.lineno for n in ast.walk(rt_cls)
                 and ((n.arg if isinstance(n, ast.arg) else n.id) in ("um", "am"))] if rt_cls else [])
 check("wave-2 done-when: Runtime threads no message ids",
       not um_am_sites, f"{len(um_am_sites)} site(s): " + ", ".join(f":{ln}" for ln in um_am_sites[:10]))
+
+# Clause 5 (wave 2): Runtime no longer hand-edits the registry's launching set —
+# begin_launch / end_launch / is_launching / forget are the verbs. A self.launching
+# read or write inside Runtime is a violation; the read-only property body
+# (self.registry.launching) is excluded: its .value is an Attribute, not self.
+launch_sites = [n.lineno for n in ast.walk(rt_cls)
+                if isinstance(n, ast.Attribute) and n.attr == "launching"
+                and isinstance(n.value, ast.Name) and n.value.id == "self"]
+check("wave-2 done-when: Runtime hand-edits no launching",
+      not launch_sites, f"{len(launch_sites)} site(s): " + ", ".join(f":{ln}" for ln in launch_sites[:10]))
 print()
 print(f"{len(PASSED)}/{len(PASSED) + len(FAILED)} checks passed")
 sys.exit(1 if FAILED else 0)

@@ -636,7 +636,7 @@ class RunRegistry:
                 indexed = set()
             rec.run_id = make_run_id(set(self.runs) | indexed)
             self.runs[rec.run_id] = rec
-            self.launching.add(rec.run_id)
+            self.begin_launch(rec.run_id)
             return
         await self._save(rec, fx)
         try:
@@ -692,6 +692,29 @@ class RunRegistry:
         else:
             await self._save(rec, fxe)
         return True
+
+    def begin_launch(self, run_id: str) -> None:
+        """Mark a run as in the launch window: spawned, task not yet registered —
+        the tick and the orphan sweep must not fail it before its task exists."""
+        self.launching.add(run_id)
+
+    def end_launch(self, run_id: str) -> None:
+        """Clear the launch mark (a no-op when the run is no longer marked)."""
+        self.launching.discard(run_id)
+
+    def is_launching(self, run_id: str) -> bool:
+        """Whether the run is in the launch window (spawned, task not yet registered)."""
+        return run_id in self.launching
+
+    def forget(self, run_id: str) -> None:
+        """Drop the process-local tables for a run: its task, its effects binding,
+        and its lock entries (both the plain key and the run: key). The record
+        stays in ``runs`` — the child chat's meta is authoritative, and the parent
+        index entry is kept (see Runtime.prune's comment)."""
+        self.tasks.pop(run_id, None)
+        self.effects.pop(run_id, None)
+        self.locks.pop(run_id, None)
+        self.locks.pop(f"run:{run_id}", None)
 
     def adopt_tables(self, runs: dict, tasks: dict, effects: dict, locks: dict,
                      launching: set) -> None:
@@ -1801,7 +1824,7 @@ class Runtime:
             await self.registry.transition(rec.run_id, "failed", cause="launch-failed", fx=fx, write_parent=False)
             return DelegationRefused("launch-failed", str(exc))
         finally:
-            self.launching.discard(rec.run_id)
+            self.registry.end_launch(rec.run_id)
             self.lock(f"run:{rec.run_id}").release()
         if rec.status != "running":  # cancelled during the launch window
             await fx.stop_child(rec.child_chat_id)
@@ -2137,7 +2160,7 @@ class Runtime:
             if rec.status != "running":  # it finished while we loaded the agent list
                 return f"{rec.run_id} is already {rec.status}; nothing to interrupt."
             rec.cause = "interrupted"
-            self.launching.add(rec.run_id)  # between tasks: not an orphan
+            self.registry.begin_launch(rec.run_id)  # between tasks: not an orphan
             try:
                 await fx.stop_child(rec.child_chat_id)
                 task = self.tasks.get(rec.run_id)
@@ -2161,7 +2184,7 @@ class Runtime:
                                                 rec.fallback_chain[rec.model_index])
                 self.tasks[rec.run_id] = await fx.start_task(rec.child_chat_id, self._drive(rec, agent, fx, session, messages))
             finally:
-                self.launching.discard(rec.run_id)
+                self.registry.end_launch(rec.run_id)
             await self.registry.register(rec, fx)
             return f"Interrupted {rec.run_id} and sent the new instructions; it keeps its session and will brief you when done."
 
@@ -2190,7 +2213,7 @@ class Runtime:
             now = self.clock()
             for rec in list(self.runs.values()):
                 fx = self.effects.get(rec.run_id) or next(iter(self.effects.values()), None)
-                if fx is None or rec.status != "running" or rec.run_id in self.launching:
+                if fx is None or rec.status != "running" or self.registry.is_launching(rec.run_id):
                     continue
                 task = self.tasks.get(rec.run_id)
                 if task is None or task.done():
@@ -2227,9 +2250,8 @@ class Runtime:
             if rec.status in TERMINAL and run_id in self.ledger.briefed_done and \
                     not any(n.run_id == run_id for q in self.ledger.pending.values() for n in q) and \
                     not any(r.status == "running" and r.health_check_of == run_id for r in self.runs.values()):
-                for table in (self.tasks, self.effects, self.wakeups, self.locks):
-                    table.pop(run_id, None)
-                self.locks.pop(f"run:{run_id}", None)
+                self.registry.forget(run_id)
+                self.wakeups.pop(run_id, None)
         # The parent index entry is deliberately kept: the panel reads a run's terminal status
         # from it, and a poll that lands after the entry is gone keeps showing "running" forever.
         # Entries are small and RunRegistry.prune() caps them on every write.
@@ -2293,7 +2315,7 @@ class Runtime:
     async def reconcile_orphans(self, records: list[RunRecord], fx) -> None:
         """Called when a query rehydrates runs from disk: running records with no task here are orphans."""
         for rec in records:
-            if rec.status == "running" and rec.run_id not in self.tasks and rec.run_id not in self.launching \
+            if rec.status == "running" and rec.run_id not in self.tasks and not self.registry.is_launching(rec.run_id) \
                     and not await self._alive_elsewhere(rec, fx):
                 self.effects.setdefault(rec.run_id, fx)
                 rec.error = rec.error or "the server restarted while this run was in progress"
