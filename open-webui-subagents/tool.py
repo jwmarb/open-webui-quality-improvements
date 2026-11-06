@@ -1157,7 +1157,7 @@ class Delivery:
     async def wake(self, owner: str, parent_chat_id: str, fx) -> None:
         """Wake this parent; the one-wake rule (exactly ONE wake task per parent
         chat, with the bounded wake_again follow-up rounds) lives in the class
-        docstring — this method is what enforces it."""
+        docstring — this method, _start_wake and _wake_finished are what enforce it."""
         if parent_chat_id in self.wake_tasks:
             self.wake_again.add(parent_chat_id)
             return
@@ -2432,9 +2432,9 @@ Runtime.VERSION = _source_version()
 # (stale class: their methods belong to the old generation) while their tables
 # are, carried into this generation's rebuild (see _runtime). The carried Ledger
 # instance is still an old-generation object, so a Ledger.__init__ shape change
-# needs a process restart; wake done-callbacks registered by the old generation
-# stay bound to the old object and write into the same carried dicts, which is
-# safe.
+# needs a process restart; callbacks registered by the old generation stay
+# bound to the old object and write into the same carried dicts — the
+# bounded-hazard note in _runtime() is the record of what that can do.
 # A deny-list, not an enumerated allow-list, because a 17th table added in a
 # future commit is adopted automatically, with nothing to update. The trade-off
 # is the other direction: a NEW per-generation name must be added here, or the
@@ -2493,8 +2493,9 @@ def _runtime() -> Runtime:
             # The ledger, the Effects instances in the tables, and the RunRecords are
             # carried the same way: old-generation objects in this generation's code.
             # In-flight coroutines calling their own old methods is the designed half,
-            # mostly safe: an old wake done-callback can restart a second
-            # old-generation liveness loop on the stale runtime, and the two loops
+            # mostly safe: any old-generation callback (a wake done-callback, a
+            # flush-failure path) can restart a second liveness loop on the stale
+            # runtime, and the two loops
             # then tick the shared tables at once — the shared locks, hc_in_flight
             # and stall_checked flags bound the duplication (an extra wake round is
             # possible), and a process restart is the clean fix. The other hazard
@@ -2511,17 +2512,18 @@ def _runtime() -> Runtime:
             # attributes; bridge them into the new delivery by reference so in-flight
             # briefings and wakes finish in the old code and write into the containers
             # the new code reads.
-            # The wake tables (wake_tasks, wake_again, wake_failures) landed after
-            # the other three: a runtime predating them has no such attributes, so
-            # reading them unconditionally would raise AttributeError here and fail
-            # every tool call until a restart. Missing tables default to empty —
-            # exactly what a fresh Delivery.__init__ gives them.
-            rt.delivery.adopt_tables(getattr(old, "ledger", Ledger()),
-                                     getattr(old, "flush_tasks", {}),
+            # Only wake_tasks and wake_again have ever been absent: the
+            # wake-retry work (8d10c2e) added those two, while ledger, flush_tasks,
+            # wake_failures and pending_wakes date to the first commit — so those
+            # four are read unconditionally (a renamed or dropped table must fail
+            # loudly, not be silently replaced by an empty one), and the two get
+            # the same empty defaults a fresh Delivery.__init__ gives them, so a
+            # direct live reload from a pre-wake-retry generation cannot raise
+            # AttributeError here and fail every tool call until a restart.
+            rt.delivery.adopt_tables(old.ledger, old.flush_tasks,
                                      getattr(old, "wake_tasks", {}),
                                      getattr(old, "wake_again", set()),
-                                     getattr(old, "wake_failures", {}),
-                                     getattr(old, "pending_wakes", {}))
+                                     old.wake_failures, old.pending_wakes)
         else:
             # The delivery object itself is NOT adopted: it is an instance of the OLD
             # generation's class, so its methods are stale — the new runtime keeps its

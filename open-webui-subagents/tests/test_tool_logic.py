@@ -368,13 +368,16 @@ delivery_table_sites = [n.lineno for n in ast.walk(rt_cls)
 check("wave-2 done-when: Runtime touches no delivery table",
       not delivery_table_sites, f"{len(delivery_table_sites)} site(s): " + ", ".join(f":{ln}" for ln in delivery_table_sites[:10]))
 
-# Clause 7 (wave 2, concept-level companion to clause 4): Runtime makes no
+# Clause 7 (wave 2, call-site companion to clause 4): Runtime makes no
 # turn-verb calls at all — the fx calls create_child_chat / append_turn /
 # run_turn / retarget_turn are ChildSession's, not Runtime's. Clause 4 is
 # spelling-level (renaming the ids satisfies it); this gate counts call sites,
-# so re-threading a turn call through Runtime under any id name shows here.
-# DISCLOSED BLIND SPOT: only calls are counted — passing a bound verb as a
-# value (fx.run_turn without invoking it) satisfies this gate.
+# so re-threading a turn call through Runtime under any id name shows here —
+# for a call written literally inside the class.
+# DISCLOSED BLIND SPOTS: a verb rename satisfies this gate exactly as an id
+# rename satisfies clause 4; passing a bound verb as a value (fx.run_turn
+# without invoking it, or getattr(fx, "run_turn")) satisfies it; and a
+# module-level helper that calls the verb is outside the Runtime span.
 TURN_VERBS = ("create_child_chat", "append_turn", "run_turn", "retarget_turn")
 turn_verb_calls = ([n.lineno for n in ast.walk(rt_cls)
                     if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
