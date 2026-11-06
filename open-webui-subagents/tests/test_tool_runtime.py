@@ -2423,7 +2423,7 @@ async def scenario_reload_bridges_pre_delivery_tables():
         ledger={"pin": "ledger"}, flush_tasks={"pin": "flush"},
         wake_failures={"pin": 1}, pending_wakes={"pin": ("u1", 0.0, object())},
         wake_tasks={"pin": "wake-task"}, wake_again={"pin"},
-        snapshots={}, wakeups={}, hc_in_flight=set(), swept=False, sweep_task=None)
+        snapshots={}, wakeups={}, hc_in_flight=set(), swept=True, sweep_task=object())
     reg = T.shared_registry()
     orig_runtime = getattr(reg, "runtime", None)
     try:
@@ -2488,20 +2488,25 @@ async def scenario_reload_adopts_state():
         rt2 = T._runtime()
         await asyncio.sleep(0.01)  # let the cancelled liveness task process the cancellation
         # The deny-list is the literal complement of tool.py's _PER_GENERATION_STATE,
-        # not a read of it: __init__ sets 20 attributes, _PER_GENERATION_STATE enumerates
+        # not a read of it: __init__ sets 11 attributes, _PER_GENERATION_STATE enumerates
         # four, and the adopted set is the rest (verified by AST). A pin that derived the
         # list from the thing it tests would pass by measuring nothing.
         deny = frozenset({"clock", "limits", "ticking", "liveness_task"})
         # The registry OBJECT is deliberately not carried (its class is the old
-        # generation's — see scenario_reload_does_not_keep_the_old_registry_class);
-        # every one of its tables is, by reference, so the identity check moves one
-        # level down: each registry table, and each other runtime table.
-        dropped = [n for n in vars(rt1) if n not in deny and n != "registry"
+        # generation's — see scenario_reload_does_not_keep_the_old_registry_class); the
+        # delivery OBJECT is the same (see scenario_reload_does_not_keep_the_old_delivery_class);
+        # every one of their tables is, by reference, so the identity check moves one level
+        # down: each registry table, each delivery table, and each other runtime table.
+        dropped = [n for n in vars(rt1) if n not in deny and n != "registry" and n != "delivery"
                    and getattr(rt2, n) is not getattr(rt1, n)]
         dropped += [f"registry.{n}" for n in vars(rt1.registry) if n != "_rt"
                     and getattr(rt2.registry, n) is not getattr(rt1.registry, n)]
+        if hasattr(rt1, "delivery") and hasattr(rt2, "delivery"):
+            dropped += [f"delivery.{n}" for n in vars(rt1.delivery) if n != "_rt"
+                        and getattr(rt2.delivery, n) is not getattr(rt1.delivery, n)]
         check("reload: every state table survives a reload as the same object",
-              not dropped and len(vars(rt1.registry)) > 1, dropped)
+              not dropped and len(vars(rt1.registry)) > 1
+              and (not hasattr(rt1, "delivery") or len(vars(rt1.delivery)) > 1), dropped)
         check("reload: the old liveness loop is cancelled on reload", rt1.liveness_task.cancelled())
         check("reload: the reloaded runtime is installed on the shared registry", reg.runtime is rt2)
         # The deny-list direction: the four non-adopted names must be FRESH on the new
@@ -2640,6 +2645,77 @@ async def scenario_reload_does_not_keep_the_old_registry_class():
                     t.cancel()
         T.Runtime.VERSION = old_version
         reg.runtime = orig_runtime
+async def scenario_delivery_owns_the_tables():
+    """Delivery owns the six tables: the Runtime exposes them as read-only views, and
+    a fresh runtime's six tables ARE the Delivery's tables by identity. Written against
+    the public names: the tables must not also be plain Runtime attributes (that would
+    be a second, shadowing copy that a reload would carry separately)."""
+    rt, fx = fresh(answer("<result>x</result>"))
+    if not hasattr(T, "Delivery"):
+        check("delivery owns tables: T.Delivery exists", False, "no Delivery class in tool.py")
+        return
+    check("delivery owns tables: the Runtime exposes a Delivery object of the right class",
+          hasattr(rt, "delivery") and type(rt.delivery) is T.Delivery,
+          (getattr(rt, "delivery", None) and type(rt.delivery)))
+    if not hasattr(rt, "delivery"):
+        return
+    d = rt.delivery
+    check("delivery owns tables: all six Runtime tables are the Delivery's tables, by identity",
+          rt.ledger is d.ledger and rt.flush_tasks is d.flush_tasks
+          and rt.wake_tasks is d.wake_tasks and rt.wake_again is d.wake_again
+          and rt.wake_failures is d.wake_failures and rt.pending_wakes is d.pending_wakes,
+          (id(rt.ledger), id(d.ledger), id(rt.wake_tasks), id(d.wake_tasks)))
+    check("delivery owns tables: none of the six tables is a plain Runtime attribute",
+          not {"ledger", "flush_tasks", "wake_tasks", "wake_again", "wake_failures", "pending_wakes"} & set(vars(rt)),
+          set(vars(rt)))
+
+
+async def scenario_reload_does_not_keep_the_old_delivery_class():
+    """A reload must not adopt the old generation's Delivery OBJECT: its methods are
+    the old class's. Stand-in: the old delivery is an instance of a subclass whose
+    wake() is a no-op stub. After the reload the new runtime's delivery must be this
+    generation's class, carry the old tables by reference, and be bound to the new
+    runtime."""
+    old_version = T.Runtime.VERSION
+    if not hasattr(T, "Delivery"):
+        check("reload delivery: T.Delivery exists", False, "no Delivery class in tool.py")
+        return
+
+    class _OldDelivery(T.Delivery):
+        async def wake(self, owner, parent, fx):   # the old generation: no-op stub
+            pass
+
+    class _OldRuntime(T.Runtime):
+        VERSION = old_version
+
+    rt1 = _OldRuntime()
+    rt1.limits = T.Limits(liveness_seconds=3600, stall_seconds=3600)
+    old_del = _OldDelivery(rt1)
+    old_del.ledger.enqueue("parent", T.Notice("sub-0dd0", "done"), 1.0)
+    rt1.delivery = old_del
+
+    reg = T.shared_registry()
+    orig_runtime = getattr(reg, "runtime", None)
+    rt2 = None
+    try:
+        reg.runtime = rt1
+        T.Runtime.VERSION = "pin: cross-generation reload"
+        rt2 = T._runtime()
+        check("reload: the new runtime's delivery is this generation's class, not the old object",
+              type(rt2.delivery) is T.Delivery and rt2.delivery is not old_del
+              and rt2.delivery._rt is rt2, type(rt2.delivery))
+        check("reload: the old delivery's six tables are carried by reference",
+              rt2.ledger is old_del.ledger and rt2.flush_tasks is old_del.flush_tasks
+              and rt2.wake_tasks is old_del.wake_tasks and rt2.wake_again is old_del.wake_again
+              and rt2.wake_failures is old_del.wake_failures
+              and rt2.pending_wakes is old_del.pending_wakes, list(rt2.ledger.pending))
+    finally:
+        if rt2 is not None:
+            for t in (rt2.liveness_task, rt2.sweep_task):
+                if t is not None and not t.done():
+                    t.cancel()
+        T.Runtime.VERSION = old_version
+        reg.runtime = orig_runtime
 
 
 async def main():
@@ -2676,8 +2752,9 @@ async def main():
               scenario_sweep_not_awaited_inline, scenario_viewer_one_request_per_tick,
               scenario_valves_apply_on_next_call, scenario_spawn_reservation_window,
               scenario_reload_bridges_pre_registry_tables, scenario_reload_adopts_state,
-              scenario_reload_bridges_pre_delivery_tables,
-              scenario_reload_does_not_keep_the_old_registry_class]:
+              scenario_reload_bridges_pre_delivery_tables, scenario_delivery_owns_the_tables,
+              scenario_reload_does_not_keep_the_old_registry_class,
+              scenario_reload_does_not_keep_the_old_delivery_class]:
         print(f"--- {s.__name__}")
         try:
             await asyncio.wait_for(s(), 20)

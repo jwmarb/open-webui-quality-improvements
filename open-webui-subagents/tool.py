@@ -1030,6 +1030,31 @@ def compose_briefing(notices: list[Notice], runs: dict[str, RunRecord], max_outp
     parent = next((runs[m].parent_chat_id for m in mentioned if m in runs), None)
     still = [r for r in runs.values() if r.status == "running" and r.parent_chat_id == parent and r.run_id not in mentioned]
     return render_briefing(blocks, still), mentioned, held
+class Delivery:
+    """Owns the six briefing/wake tables — the coalescing ledger, the flush
+    tasks, and the wake bookkeeping. The Runtime no longer carries them; it
+    exposes them as read views (see the read-only views section). A reload
+    rebuilds the Delivery as this generation's class with the old tables
+    carried in (see _runtime)."""
+
+    def __init__(self, rt: "Runtime") -> None:
+        self._rt = rt
+        self.ledger = Ledger()
+        self.flush_tasks: dict[str, asyncio.Task] = {}
+        self.wake_failures: dict[str, int] = {}
+        self.pending_wakes: dict[str, tuple[str, float, Any]] = {}  # parent -> (owner, due, effects)
+        self.wake_tasks: dict[str, asyncio.Task] = {}   # parent -> the ONE in-flight wake (see _wake)
+        self.wake_again: set[str] = set()               # parent -> a briefing landed during that wake
+
+    def adopt_tables(self, ledger, flush_tasks, wake_tasks, wake_again, wake_failures, pending_wakes) -> None:
+        """Bridge for a runtime built before the tables moved here: take the old
+        containers by reference, exactly as the registry's adopt_tables does."""
+        self.ledger = ledger
+        self.flush_tasks = flush_tasks
+        self.wake_tasks = wake_tasks
+        self.wake_again = wake_again
+        self.wake_failures = wake_failures
+        self.pending_wakes = pending_wakes
 
 
 # ---------------------------------------------------------------------------
@@ -1686,26 +1711,24 @@ class Runtime:
     def __init__(self, clock: Callable[[], float] = time.time):
         self.clock = clock
         self.registry = RunRegistry(self)   # owns runs/tasks/effects/locks/launching
+        self.delivery = Delivery(self)      # owns the six briefing/wake tables
         self.snapshots: dict[str, dict] = {}    # parent_chat_id -> wake context
-        self.ledger = Ledger()
-        self.flush_tasks: dict[str, asyncio.Task] = {}
         self.liveness_task: Optional[asyncio.Task] = None
         self.ticking = False
         self.limits = Limits()
         self.hc_in_flight: set[str] = set()
         self.swept = False
         self.wakeups: dict[str, asyncio.Event] = {}
-        self.wake_failures: dict[str, int] = {}
-        self.pending_wakes: dict[str, tuple[str, float, Any]] = {}  # parent -> (owner, due, effects)
-        self.wake_tasks: dict[str, asyncio.Task] = {}   # parent -> the ONE in-flight wake (see _wake)
-        self.wake_again: set[str] = set()               # parent -> a briefing landed during that wake
         self.sweep_task: Optional[asyncio.Task] = None  # retained so the GC cannot take the sweep mid-flight
 
 
-    # --- read-only views over the registry's tables -------------------------
-    # The tables live on the registry; these expose them by reference so the ~30
-    # existing sites (self.runs[x] = ..., self.launching.add(...)) keep working without
-    # moving, and a reload carries the registry's tables into the new registry (see _runtime).
+    # --- read-only views over the registry's and delivery's tables ----------
+    # The tables live on the registry and the delivery; these expose them by
+    # reference as read views. No hand-edit of a table itself remains in Runtime
+    # (launching is the registry's verbs; the run table is written only inside
+    # the registry); the element writes that remain (self.effects[x] = ...,
+    # self.tasks[x] = ...) go through these views, and a reload carries both
+    # objects' tables into the new objects (see _runtime).
 
     @property
     def runs(self) -> dict[str, RunRecord]:
@@ -1726,6 +1749,30 @@ class Runtime:
     @property
     def launching(self) -> set[str]:
         return self.registry.launching
+
+    @property
+    def ledger(self) -> Ledger:
+        return self.delivery.ledger
+
+    @property
+    def flush_tasks(self) -> dict[str, asyncio.Task]:
+        return self.delivery.flush_tasks
+
+    @property
+    def wake_tasks(self) -> dict[str, asyncio.Task]:
+        return self.delivery.wake_tasks
+
+    @property
+    def wake_again(self) -> set[str]:
+        return self.delivery.wake_again
+
+    @property
+    def wake_failures(self) -> dict[str, int]:
+        return self.delivery.wake_failures
+
+    @property
+    def pending_wakes(self) -> dict[str, tuple[str, float, Any]]:
+        return self.delivery.pending_wakes
 
 
     def lock(self, key: str) -> asyncio.Lock:
@@ -2336,8 +2383,13 @@ Runtime.VERSION = _source_version()
 # The per-generation state: the four names a reload must NOT adopt because
 # they are process-local (the clock, the limits, the tick flag, the liveness
 # loop). Everything else on the old runtime is adopted by reference — except
-# `registry`, which is rebuilt as this generation's class with the old tables
-# carried into it (see _runtime).
+# `registry` and `delivery`, which are deliberately NOT adopted as objects
+# (stale class: their methods belong to the old generation) while their tables
+# are, carried into this generation's rebuild (see _runtime). The carried Ledger
+# instance is still an old-generation object, so a Ledger.__init__ shape change
+# needs a process restart; wake done-callbacks registered by the old generation
+# stay bound to the old object and write into the same carried dicts, which is
+# safe.
 # A deny-list, not an enumerated allow-list, because a 17th table added in a
 # future commit is adopted automatically, with nothing to update. The trade-off
 # is the other direction: a NEW per-generation name must be added here, or the
@@ -2350,6 +2402,10 @@ _PER_GENERATION_STATE = frozenset({"clock", "limits", "ticking", "liveness_task"
 # The read-only @property names that delegate to the registry's tables: not settable,
 # so the adoption loop skips them; the registry's tables are carried separately (below).
 _REGISTRY_DELEGATIONS = frozenset({"runs", "tasks", "effects", "locks", "launching"})
+# The read-only @property names that delegate to the delivery's tables: not
+# settable, so the adoption loop skips them; the delivery's tables are carried
+# separately (below).
+_DELIVERY_DELEGATIONS = frozenset({"ledger", "flush_tasks", "wake_tasks", "wake_again", "wake_failures", "pending_wakes"})
 
 
 def _runtime() -> Runtime:
@@ -2372,7 +2428,8 @@ def _runtime() -> Runtime:
         # future commit is adopted automatically — no enumeration to update.
         for name, value in vars(old).items():
             if name not in _PER_GENERATION_STATE and name not in _REGISTRY_DELEGATIONS \
-                    and name != "registry":
+                    and name not in _DELIVERY_DELEGATIONS and name != "registry" \
+                    and name != "delivery":
                 setattr(rt, name, value)
         old_registry = getattr(old, "registry", None)
         if old_registry is None:
@@ -2397,6 +2454,22 @@ def _runtime() -> Runtime:
             for name, value in vars(old_registry).items():
                 if name != "_rt":
                     setattr(rt.registry, name, value)
+        old_delivery = getattr(old, "delivery", None)
+        if old_delivery is None:
+            # A runtime built before the delivery landed keeps the six tables as plain
+            # attributes; bridge them into the new delivery by reference so in-flight
+            # briefings and wakes finish in the old code and write into the containers
+            # the new code reads.
+            rt.delivery.adopt_tables(old.ledger, old.flush_tasks, old.wake_tasks,
+                                     old.wake_again, old.wake_failures, old.pending_wakes)
+        else:
+            # The delivery object itself is NOT adopted: it is an instance of the OLD
+            # generation's class, so its methods are stale — the new runtime keeps its
+            # own new-class delivery and takes the old one's tables by reference,
+            # structurally, so a table added to the delivery later is carried too.
+            for name, value in vars(old_delivery).items():
+                if name != "_rt":
+                    setattr(rt.delivery, name, value)
         task = getattr(old, "liveness_task", None)
         if task is not None and not task.done():
             task.cancel()
