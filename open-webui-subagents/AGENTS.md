@@ -6,11 +6,14 @@ Port of pi's herdr-backed subagent system (docs/DESIGN.md:3-5) that replaces Ope
 ## WHERE TO LOOK
 | Want to know | Where |
 | --- | --- |
-| Model-facing tool surface (`subagent`, `subagent_tasks`, `subagent_report`) + Valves | tool.py:2148 (`class Tools`) |
-| Runtime (spawn, answer gate, wake, prune, sweep) | tool.py:1328 (`Runtime`), `spawn` :1453, `_wake` :1790, `prune` :1984, `schedule_startup_sweep` :2050 |
-| Host-side effects (all DB/model access) | tool.py:878 (`OpenWebUIEffects`; `load_agents` :888, `chat_meta` :942, `update_chat_meta` :973, `recent_assistant_texts` :1173) |
+| Model-facing tool surface (`subagent`, `subagent_tasks`, `subagent_report`) + Valves | tool.py:2353 (`class Tools`; refusal prose in `refusal_text` :2409) |
+| Run memory (record, entry shape, write path, tolerant reader, panel projection) | tool.py:432 (`class RunRegistry`; `register` :609, `transition` :670, `get` :523, `for_parent` :526, `projection` :558) |
+| Delegation request / refusal types | tool.py:404 (`DelegationRequest`), :420 (`DelegationRefused`) |
+| Runtime (spawn, answer gate, wake, prune, sweep) | tool.py:1562 (`Runtime`), `spawn` :1643, `_wake` :1981, `prune` :2170, `schedule_startup_sweep` :2214 |
+| Process-wide runtime + structural reload adoption | tool.py:2279 (`_runtime`), :2273 (`_PER_GENERATION_STATE`), :2276 (`_REGISTRY_DELEGATIONS`) |
+| Host-side effects (all DB/model access) | tool.py:1104 (`OpenWebUIEffects`; `load_agents` :1114, `chat_meta` :1168, `update_chat_meta` :1199, `recent_assistant_texts` :1407) |
 | Global filter (tool attachment + finish_reason recording) | filter.py:49 (`class Filter`) |
-| Installer | install.py:739 (`main`), install.py:635 (`parse_args`) |
+| Installer | install.py:743 (`main`), install.py:639 (`parse_args`) |
 | Agent prompts + frontmatter (editable) | agents/{researcher,worker,reviewer,healthcheck}.md |
 | Canonical ids, data shapes + read/write contracts | docs/CONTRACT.md:5-24 |
 | Design / plan / progress | docs/DESIGN.md, docs/PLAN.md, docs/PROGRESS.md |
@@ -19,16 +22,16 @@ Port of pi's herdr-backed subagent system (docs/DESIGN.md:3-5) that replaces Ope
 
 ## CONVENTIONS
 - Canonical ids are pinned in docs/CONTRACT.md:5-24: tool `subagents`, global filter `subagents_global`, agent models `subagent-<name>` (short name = model id minus the `subagent-` prefix), run ids `sub-` + 4 hex.
-- Result contract: an agent whose system prompt contains the literal `<result>` must end with a complete `<result>…</result>` (CONTRACT.md:15; enforced at tool.py:207-243).
+- Result contract: an agent whose system prompt contains the literal `<result>` must end with a complete `<result>…</result>` (CONTRACT.md:15; enforced at tool.py:217-263).
 - `callable_by` semantics: absent/empty = orchestrator-only; `"any"` = anyone; otherwise a list of agent short names (CONTRACT.md:11).
-- `agents/*.md` is installer input only: `install.py:463` parses the hand-rolled `key: value` frontmatter (`name` must equal the filename; `builtin_tools` must be in `BUILTIN_CATEGORIES`). At runtime the tool reads workspace models with `meta.subagent.enabled: true` (tool.py:130-138) and never touches `agents/`.
-- Adding an agent = new `agents/<name>.md` + add it to the hard-coded `AGENT_NAMES` (install.py:50) + re-run the installer; there is no glob.
+- `agents/*.md` is installer input only: `install.py:440` parses the hand-rolled `key: value` frontmatter (`name` must equal the filename; `builtin_tools` must be in `BUILTIN_CATEGORIES`). At runtime the tool reads workspace models with `meta.subagent.enabled: true` (tool.py:140) and never touches `agents/`.
+- Adding an agent = new `agents/<name>.md` + add it to the hard-coded `AGENT_NAMES` (install.py:54) + re-run the installer; there is no glob.
 - `tool.py` and `filter.py` share state only via `sys.modules["owui_subagents_shared"]` (tool.py:46, filter.py:22) — the filter never imports the tool; this assumes a single server process.
 - Nothing on a hot path reads a chat blob: `chat_meta`/`chat_metas` select `id, user_id, meta`, `update_chat_meta` locks and writes the `meta` column only, and transcripts come from the `chat_message` side table (`recent_assistant_texts`/`recent_transcript`) with the full read as fallback. `Chats.get_chat_by_id` is for chat *history* (forks, `chat.history`) — 429 ms of sync CPU on the one event loop for the largest production child.
-- `chat.meta.subagent_runs` is `run_id -> {chat, status, agent, started_at, finished_at, note}` (a plain-string entry still loads), capped by `prune_index_entries` on every write. A terminal entry is kept after the run is briefed: the panel reads status from it (which is why the browser polls the parent chat only), and dropping it left the panel showing "running" for runs that had finished.
+- `chat.meta.subagent_runs` is `run_id -> {chat, status, agent, started_at, finished_at, note}` (a plain-string entry still loads), capped by `RunRegistry.prune` on every write. A terminal entry is kept after the run is briefed: the panel reads status from it (which is why the browser polls the parent chat only), and dropping it left the panel showing "running" for runs that had finished.
 - Agents are Open WebUI workspace models (`params.system` = prompt, `function_calling: native`) — tune behaviour by editing agents/*.md, not by changing code.
 - No package.json / pyproject.toml / Makefile / Dockerfile: plain top-level modules (tool.py, filter.py, install.py) and tests run as scripts.
-- The `worker` agent's code-interpreter feature is only offered with the jupyter engine (README.md:122, tool.py:96).
+- The `worker` agent's code-interpreter feature is only offered with the jupyter engine (README.md:122, tool.py:111).
 
 ## COMMANDS
 - Offline suites: `./run_tests.sh` (py_compile + the four suites run directly with python, not pytest)
@@ -42,7 +45,7 @@ Port of pi's herdr-backed subagent system (docs/DESIGN.md:3-5) that replaces Ope
 - `tests/test_integration.py` is planned (docs/PLAN.md:170) but does not exist — the live integration suite is not yet written; do not cite it.
 - `.ref` is a tracked symlink to `../open-webui-inline-visualizer/.ref`, which does not exist in this checkout — the `.ref/owui/...` source paths cited in docs/CONTRACT.md:20-22 are unavailable.
 - `docs/dev-server.sh` hard-codes `/home/joseph/...` paths, `eagle.lan:8080`, and a literal `WEBUI_SECRET_KEY`.
-- `--id-prefix` is for installer tests only; a prefixed install cannot run agents (install.py:672-674).
+- `--id-prefix` is for installer tests only; a prefixed install cannot run agents (install.py:745).
 - Do not `await Chats.get_chat_by_id(...)` (or `fx.get_chat`) from the panel query, the wake path, the lineage walk, a save, or the startup sweep — see the meta-only bullet in CONVENTIONS; that read is what made the server unresponsive.
 - Do not `await rt.startup_sweep(...)` inside a tool call: `Tools._rt_for` schedules it via `rt.schedule_startup_sweep(fx)` so a user's first call never pays for a scan of every internal chat.
 
