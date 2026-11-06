@@ -367,6 +367,46 @@ delivery_table_sites = [n.lineno for n in ast.walk(rt_cls)
                         and isinstance(n.value, ast.Name) and n.value.id == "self"]
 check("wave-2 done-when: Runtime touches no delivery table",
       not delivery_table_sites, f"{len(delivery_table_sites)} site(s): " + ", ".join(f":{ln}" for ln in delivery_table_sites[:10]))
+
+# --- delivery: the post_parent_briefing rules as pure classmethods ------------
+if hasattr(T, "Delivery") and hasattr(T.Delivery, "briefing_meta"):
+    check("delivery: briefing_meta single run + idle parent is the exact meta dict",
+          T.Delivery.briefing_meta(["sub-0001"], ["child-1"], False) ==
+          {"internal": True, "type": "subagent", "source": T.TOOL_ID,
+           "delegation_id": "sub-0001", "subagent_chat_id": "child-1"},
+          T.Delivery.briefing_meta(["sub-0001"], ["child-1"], False))
+    check("delivery: briefing_meta several runs + busy parent adds 'status': 'pending'",
+          T.Delivery.briefing_meta(["sub-0005", "sub-0006"], ["child-5", "child-6"], True) ==
+          {"internal": True, "type": "subagent", "source": T.TOOL_ID,
+           "delegation_ids": ["sub-0005", "sub-0006"], "subagent_chat_ids": ["child-5", "child-6"],
+           "status": "pending"},
+          T.Delivery.briefing_meta(["sub-0005", "sub-0006"], ["child-5", "child-6"], True))
+    check("delivery: briefing_meta has no 'status' key when the parent is not busy",
+          "status" not in T.Delivery.briefing_meta(["sub-0001"], ["child-1"], False)
+          and "status" not in T.Delivery.briefing_meta(["sub-0005", "sub-0006"], ["child-5", "child-6"], False))
+
+    if hasattr(T.Delivery, "attach_point"):
+        _q0 = {"id": "q0", "role": "user", "content": "hi"}
+        _a0 = {"id": "a0", "role": "assistant", "content": "ok", "done": True, "model": "base"}
+        _q1 = {"id": "q1", "role": "user", "content": "more"}
+        _a1 = {"id": "a1", "role": "assistant", "content": "", "done": False, "model": "base"}
+        _branch = [_q0, _a0, _q1, _a1]
+        check("delivery: attach_point parents on the latest done assistant on the branch",
+              T.Delivery.attach_point({}, "a1", _branch, "explicit-model", ["default-model"]) == ("a0", "explicit-model"),
+              T.Delivery.attach_point({}, "a1", _branch, "explicit-model", ["default-model"]))
+        check("delivery: attach_point with no explicit model uses the done assistant's model",
+              T.Delivery.attach_point({}, "a1", _branch, "", ["default-model"]) == ("a0", "base"),
+              T.Delivery.attach_point({}, "a1", _branch, "", ["default-model"]))
+        check("delivery: attach_point with no done assistant on the branch uses the leaf and the chat's first model",
+              T.Delivery.attach_point({}, "a1", [_q0, _a1], "", ["default-model"]) == ("a1", "default-model"),
+              T.Delivery.attach_point({}, "a1", [_q0, _a1], "", ["default-model"]))
+        check("delivery: attach_point with no done assistant and no models falls back to the empty string",
+              T.Delivery.attach_point({}, "a1", [_q0], "", None) == ("a1", ""),
+              T.Delivery.attach_point({}, "a1", [_q0], "", None))
+    else:
+        check("delivery: T.Delivery.attach_point exists", False, "no attach_point classmethod")
+else:
+    check("delivery: T.Delivery.briefing_meta exists", False, "no Delivery.briefing_meta in tool.py")
 print()
 print(f"{len(PASSED)}/{len(PASSED) + len(FAILED)} checks passed")
 sys.exit(1 if FAILED else 0)

@@ -1224,6 +1224,37 @@ class Delivery:
         return (run_id in self.ledger.briefed_done
                 and not any(n.run_id == run_id for q in self.ledger.pending.values() for n in q))
 
+    # --- pure briefing rules (the post_parent_briefing meta + attach point) --
+
+    @classmethod
+    def briefing_meta(cls, run_ids: list[str], child_ids: list[str], busy: bool) -> dict:
+        """The parent message's meta: the built-in's keys, singular/plural by the
+        run/child count, and 'status': 'pending' only when the parent is busy."""
+        meta = {"internal": True, "type": "subagent", "source": TOOL_ID}
+        if len(run_ids) == 1:
+            meta["delegation_id"] = run_ids[0]
+        else:
+            meta["delegation_ids"] = run_ids
+        if len(child_ids) == 1:
+            meta["subagent_chat_id"] = child_ids[0]
+        else:
+            meta["subagent_chat_ids"] = child_ids
+        if busy:
+            meta["status"] = "pending"
+        return meta
+
+    @classmethod
+    def attach_point(cls, msgs: dict, leaf, branch: list[dict], model_id: str, models) -> tuple[str, str]:
+        """(parent message id, model id) for the posted briefing: the latest done
+        assistant on the current branch (the built-in's rule), the leaf when none
+        on the branch is done; an explicit model_id wins over the done assistant's
+        model, which wins over the chat's first model."""
+        done = [m for m in branch if m.get("role") == "assistant" and m.get("done") is not False]
+        pid = done[-1]["id"] if done else leaf
+        if not model_id:
+            model_id = (done[-1].get("model") if done else None) or (models or [""])[0]
+        return pid, model_id
+
 
 # ---------------------------------------------------------------------------
 # 2. Viewer
@@ -1747,18 +1778,8 @@ class OpenWebUIEffects:
         from sqlalchemy.orm.attributes import flag_modified
 
         mid = _uuid()
-        meta = {"internal": True, "type": "subagent", "source": TOOL_ID}
-        if len(run_ids) == 1:
-            meta["delegation_id"] = run_ids[0]
-        else:
-            meta["delegation_ids"] = run_ids
-        if len(child_ids) == 1:
-            meta["subagent_chat_id"] = child_ids[0]
-        else:
-            meta["subagent_chat_ids"] = child_ids
         busy = await self.is_active(parent_chat_id)
-        if busy:
-            meta["status"] = "pending"
+        meta = Delivery.briefing_meta(run_ids, child_ids, busy)
         async with Chats._chat_transaction(parent_chat_id) as (_, parent):
             if parent is None or parent.user_id != rec_owner:
                 return False
@@ -1768,10 +1789,7 @@ class OpenWebUIEffects:
             leaf = hist.get("currentId")
             # Attach after the latest finished assistant on the current branch (the built-in's rule).
             branch = get_message_list(msgs, leaf) if leaf in msgs else []
-            done = [m for m in branch if m.get("role") == "assistant" and m.get("done") is not False]
-            pid = done[-1]["id"] if done else leaf
-            if not model_id:
-                model_id = (done[-1].get("model") if done else None) or (data.get("models") or [""])[0]
+            pid, model_id = Delivery.attach_point(msgs, leaf, branch, model_id, data.get("models"))
             msg = {"id": mid, "parentId": pid, "childrenIds": [], "role": "user", "content": content,
                    "model": model_id, "meta": meta, "timestamp": int(time.time())}
             msgs[mid] = msg
