@@ -4,7 +4,7 @@
   python tests/test_tool_logic.py
 """
 from __future__ import annotations
-
+import ast
 import importlib.util
 import json
 import pathlib
@@ -280,6 +280,60 @@ check("viewer: the default panel interval costs a third of the polls it used to"
 check("meta reads: the batched chat_metas chunk is one IN list, not per-chat queries",
       T.META_CHUNK_SIZE == 500)
 
+# --- wave-1 done-when (permanent gate; concept-level, AST) -------------------
+# Ported from /tmp/wave1-done-when.sh (clauses 1-2). The first version of this
+# gate grepped the literal 'subagent_runs' inside class Runtime and went silently
+# green the moment the key moved to RunRegistry.INDEX_KEY — a gate a rename can
+# satisfy measures spelling, not the rule. So every read below goes through the
+# AST over the real ClassDef, and every extraction is guarded: an implausibly
+# small span FAILS, it never reports a count.
+# Clause 1: Runtime reads the PARENT INDEX (subagent_runs) by no spelling.
+#   Inside the Runtime span: an ast.Attribute read of INDEX_KEY is a violation,
+#   and any ast.Constant string containing 'subagent_run' is a violation (that
+#   catches both key spellings, in code and in docstrings). An ast.Attribute read
+#   of RECORD_KEY is reported as informational detail, not a failure: Runtime's
+#   record readers (lineage_of, startup_sweep) are required to read the child
+#   record through the constant — that is the plan's intended end state.
+#   DISCLOSED BLIND SPOTS: an alias assigned OUTSIDE Runtime (`_K =
+#   RunRegistry.INDEX_KEY`) and read from inside is not caught — spelling can
+#   never be fully closed (aliases assigned inside Runtime are caught, because
+#   the assignment's value is itself an attribute read); and a `#` comment
+#   naming the key is likewise invisible — comments are not AST nodes. The
+#   check's detail (span size, violations, the informational RECORD_KEY reads)
+#   is printed only when a check fails, per this file's check() convention.
+# Clause 2: the enumerated adoption manifest is gone: zero '_ADOPTED_STATE'
+#   occurrences and zero 'hasattr(old' adoption sites (the guarded loop is what
+#   silently skipped a 17th table).
+# Clause 3 (a finished-then-pruned run still projects as done) is a PROXY here —
+#   its real bar is the behavioural canary in test_tool_runtime.py
+#   (scenario_index_status_and_pruning, 'index: a briefed, pruned run keeps its
+#   terminal entry') plus the node-gated fold agreement, so it is not measured
+#   in this file.
+tool_src = (ROOT / "tool.py").read_text()
+tool_tree = ast.parse(tool_src)
+rt_cls = next((n for n in tool_tree.body if isinstance(n, ast.ClassDef) and n.name == "Runtime"), None)
+rt_span = rt_cls.end_lineno - rt_cls.lineno if rt_cls else 0
+check("done-when 1: Runtime span extracted from the real ClassDef (>= 100 lines, else the count is meaningless)",
+      rt_cls is not None and rt_span >= 100,
+      f"span={rt_span} lines" if rt_cls else "no class Runtime found")
+if rt_cls is not None and rt_span >= 100:
+    bad, info = [], []
+    for n in ast.walk(rt_cls):
+        if isinstance(n, ast.Attribute) and n.attr == "INDEX_KEY":
+            bad.append((n.lineno, "reads the parent index: " + n.attr))
+        elif isinstance(n, ast.Attribute) and n.attr == "RECORD_KEY":
+            info.append((n.lineno, "reads the record key through the constant (plan-intended)"))
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and "subagent_run" in n.value:
+            bad.append((n.lineno, "names a persisted key in a string literal: " + n.value))
+    detail = f"{len(bad)} violation(s)" + ("; " + "; ".join(f":{ln} {what}" for ln, what in bad[:5]) if bad else "")
+    if info:
+        detail += "; " + str(len(info)) + " RECORD_KEY read(s) informational: " + ", ".join(f":{ln}" for ln, _ in info)
+    check("done-when 1: Runtime reads the parent index by no spelling (zero INDEX_KEY reads, zero 'subagent_run' strings)",
+          not bad, detail)
+check("done-when 2: _ADOPTED_STATE removed", tool_src.count("_ADOPTED_STATE") == 0,
+      f"{tool_src.count('_ADOPTED_STATE')} occurrence(s)")
+check("done-when 2: no hasattr-guarded adoption site", tool_src.count("hasattr(old") == 0,
+      f"{tool_src.count('hasattr(old')} site(s) — a 17th table would still be silently skipped")
 print()
 print(f"{len(PASSED)}/{len(PASSED) + len(FAILED)} checks passed")
 sys.exit(1 if FAILED else 0)
