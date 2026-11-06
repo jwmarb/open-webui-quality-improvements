@@ -84,6 +84,7 @@ class FakeEffects:
     async def run_turn(self, rec, model_id, um, am, messages, tool_ids, skill_ids, filter_ids,
                        max_iterations, system_prompt="", features=None, default_terminal=""):
         self.calls.append({"features": dict(features or {}), "run": rec.run_id, "model": model_id,
+                           "um": um, "am": am,
                            "tool_ids": tool_ids, "skill_ids": skill_ids, "filter_ids": filter_ids,
                            "prompt": messages[-1]["content"], "n_messages": len(messages), "system": system_prompt,
                            "default_terminal": default_terminal, "terminal_id": rec.terminal_id})
@@ -312,6 +313,61 @@ async def scenario_fallback():
     check("fallback: walks the chain on errors", [c["model"] for c in fx.calls] == ["subagent-researcher", "flaky", "backup"], [c["model"] for c in fx.calls])
     check("fallback: same turn, no duplicated user message", all(c["n_messages"] == 1 for c in fx.calls))
     check("fallback: run done with the backup answer", rec.status == "done" and "from backup" in rec.result)
+
+
+async def scenario_child_session_ids_follow_the_turn():
+    """The turn ids follow the child's history: the fallback retry keeps the failed
+    turn's pair, the next turn is a new pair parented on the previous am, and an
+    interrupt lands on a fresh currentId. (Pins the ids ChildSession will hold.)"""
+    started = asyncio.Event()
+    n = {"i": 0}
+
+    async def script(rec, model, msgs):
+        n["i"] += 1
+        if n["i"] == 1:
+            return {"error": "upstream 502"}     # the primary model fails once
+        if n["i"] == 2:
+            return {"text": ""}                  # reasoning-only: nudged
+        if n["i"] == 3:
+            started.set()
+            await asyncio.sleep(10)
+        return {"text": f"<result>new work: {msgs[-1]['content'][-6:]}</result>"}
+
+    rt, fx = fresh(script, models=[agent_model("researcher", fallbacks=["flaky", "backup"])])
+    created = {}
+    orig_create = fx.create_child_chat
+
+    async def create(rec, prompt, model_id):
+        um, am = await orig_create(rec, prompt, model_id)
+        created["currentId"] = fx.chats[rec.child_chat_id].chat["history"]["currentId"]
+        return um, am
+
+    fx.create_child_chat = create
+    rec, _ = await spawn(rt, fx)
+    await started.wait()
+    out = await rt.interrupt(rec, fx, "do Z!")
+    await settle(rt, fx)
+    child = rec.child_chat_id
+    msgs = fx.chats[child].chat["history"]["messages"]
+    check("ids: the first turn's am is the child's currentId at create time",
+          len(fx.calls) >= 3 and fx.calls[0]["am"] == created["currentId"],
+          (created, [c["am"] for c in fx.calls]))
+    check("ids: the assistant message is parented on its user message",
+          msgs.get(fx.calls[0]["am"], {}).get("parentId") == fx.calls[0]["um"], msgs.get(fx.calls[0]["am"]))
+    check("ids: the fallback retry reuses the failed turn's pair",
+          fx.calls[1]["am"] == fx.calls[0]["am"] and fx.calls[1]["um"] == fx.calls[0]["um"],
+          [(c["um"], c["am"]) for c in fx.calls[:2]])
+    check("ids: the nudge turn is a new pair parented on the previous am",
+          fx.calls[2]["um"] != fx.calls[0]["um"] and fx.calls[2]["am"] != fx.calls[0]["am"]
+          and msgs.get(fx.calls[2]["um"], {}).get("parentId") == fx.calls[1]["am"],
+          [(c["um"], c["am"]) for c in fx.calls[1:3]])
+    check("ids: the interrupt turn lands on a fresh currentId",
+          "Interrupted" in out and len(fx.calls) == 4
+          and fx.calls[3]["am"] == fx.chats[child].chat["history"]["currentId"]
+          and msgs.get(fx.calls[3]["um"], {}).get("parentId") == fx.calls[2]["am"],
+          ([(c["um"], c["am"]) for c in fx.calls[2:]], fx.chats[child].chat["history"]["currentId"]))
+    check("ids: the interrupt turn completed the run", rec.status == "done" and "do Z!" in (rec.result or ""),
+          (rec.status, rec.result))
 
 
 async def scenario_all_fail():
@@ -1148,6 +1204,77 @@ async def scenario_open_webui_effects_terminal_form():
     host.config_raise = False
 
     check("effects form: request is built internal", host.build_request_internal is True)
+
+
+async def scenario_post_parent_briefing_rules():
+    """The real post_parent_briefing over the host: the attach point is the latest
+    done assistant on the current branch, the model falls back
+    explicit -> done[-1].model -> chat.models[0], the owner is enforced, the meta
+    keys switch singular/plural with the run count, and only a busy parent gets
+    the socket emit."""
+    rt, fx = fresh(answer("<result>x</result>"))
+    fx.host.chats["parent"] = Chat("parent", "u1", meta={}, chat={
+        "models": ["base"],
+        "history": {"currentId": "a1", "messages": {
+            "q0": {"id": "q0", "parentId": None, "childrenIds": ["a0"], "role": "user", "content": "hi"},
+            "a0": {"id": "a0", "parentId": "q0", "childrenIds": ["q1"], "role": "assistant",
+                   "content": "ok", "done": True, "model": "base"},
+            "q1": {"id": "q1", "parentId": "a0", "childrenIds": ["a1"], "role": "user", "content": "more"},
+            "a1": {"id": "a1", "parentId": "q1", "childrenIds": [], "role": "assistant",
+                   "content": "", "done": False, "model": "base"},
+            # an off-branch finished assistant: must not be the attach point
+            "b0": {"id": "b0", "parentId": None, "childrenIds": ["b1"], "role": "user", "content": "off"},
+            "b1": {"id": "b1", "parentId": "b0", "childrenIds": [], "role": "assistant",
+                   "content": "off", "done": True, "model": "off-model"}}}})
+
+    n = len(fx.host.message_upserts)
+    ok = await fx.post_parent_briefing("u1", "parent", "briefing", ["sub-0001"], ["child-1"], "explicit-model")
+    check("briefing: a post to the right owner wrote the message (returns busy, False when idle)",
+          ok is False and len(fx.host.message_upserts) == n + 1, (ok, len(fx.host.message_upserts)))
+    b = fx.host.message_upserts[-1][2]
+    check("briefing: parented on the latest done assistant on the current branch (not the leaf, not off-branch)",
+          b["parentId"] == "a0", b)
+    check("briefing: the explicit model wins", b["model"] == "explicit-model", b["model"])
+    check("briefing: one run uses the singular meta keys",
+          b["meta"].get("delegation_id") == "sub-0001" and b["meta"].get("subagent_chat_id") == "child-1"
+          and "delegation_ids" not in b["meta"] and "subagent_chat_ids" not in b["meta"], b["meta"])
+
+    await fx.post_parent_briefing("u1", "parent", "briefing 2", ["sub-0002"], ["child-2"], "")
+    check("briefing: no explicit model -> the done assistant's model",
+          fx.host.message_upserts[-1][2]["model"] == "base", fx.host.message_upserts[-1][2]["model"])
+
+    fx.host.chats["leaf-only"] = Chat("leaf-only", "u1", meta={}, chat={
+        "models": ["default-model"],
+        "history": {"currentId": "l1", "messages": {
+            "l0": {"id": "l0", "parentId": None, "childrenIds": ["l1"], "role": "user", "content": "q"},
+            "l1": {"id": "l1", "parentId": "l0", "childrenIds": [], "role": "assistant",
+                   "content": "", "done": False, "model": "x"}}}})
+    await fx.post_parent_briefing("u1", "leaf-only", "briefing 3", ["sub-0003"], ["child-3"], "")
+    check("briefing: no done assistant on the branch -> the chat's first model",
+          fx.host.message_upserts[-1][2]["model"] == "default-model", fx.host.message_upserts[-1][2]["model"])
+
+    n = len(fx.host.message_upserts)
+    ok = await fx.post_parent_briefing("mallory", "parent", "briefing 4", ["sub-0004"], ["child-4"], "")
+    check("briefing: an owner mismatch returns False and writes nothing",
+          ok is False and len(fx.host.message_upserts) == n)
+
+    await fx.post_parent_briefing("u1", "parent", "briefing 5", ["sub-0005", "sub-0006"], ["child-5", "child-6"], "")
+    b5 = fx.host.message_upserts[-1][2]
+    check("briefing: several runs use the plural meta keys",
+          b5["meta"].get("delegation_ids") == ["sub-0005", "sub-0006"]
+          and b5["meta"].get("subagent_chat_ids") == ["child-5", "child-6"]
+          and "delegation_id" not in b5["meta"] and "subagent_chat_id" not in b5["meta"], b5["meta"])
+
+    e = len(fx.host.sio_emits)
+    await fx.post_parent_briefing("u1", "parent", "briefing 6", ["sub-0007"], ["child-7"], "")
+    check("briefing: an idle parent gets no socket emit", len(fx.host.sio_emits) == e, fx.host.sio_emits)
+    fx.host.active.add("parent")
+    await fx.post_parent_briefing("u1", "parent", "briefing 7", ["sub-0008"], ["child-8"], "")
+    fx.host.active.discard("parent")
+    check("briefing: a busy parent gets the chat:reload emit",
+          len(fx.host.sio_emits) == e + 1
+          and fx.host.sio_emits[-1]["data"]["chat_id"] == "parent"
+          and fx.host.sio_emits[-1]["data"]["data"]["type"] == "chat:reload", fx.host.sio_emits)
 
 
 @contextlib.contextmanager
@@ -2112,6 +2239,41 @@ async def scenario_reload_bridges_pre_registry_tables():
         reg.runtime = orig_runtime
 
 
+
+async def scenario_reload_bridges_pre_delivery_tables():
+    """A runtime built BEFORE the delivery tables moved (they were plain Runtime
+    attributes next to a real registry) must have every one of them adopted BY
+    REFERENCE on reload, or in-flight briefings and wakes are lost. Green today
+    because the structural adoption loop setattr's each attribute — this pins it.
+    The companion scenario_reload_bridges_pre_registry_tables pins the five tables
+    the registry now owns; this pins the delivery half the registry does not."""
+    old_version = T.Runtime.VERSION
+    old = types.SimpleNamespace(
+        VERSION="pin: pre-delivery",
+        registry=T.RunRegistry(None),
+        ledger={"pin": "ledger"}, flush_tasks={"pin": "flush"},
+        wake_failures={"pin": 1}, pending_wakes={"pin": ("u1", 0.0, object())},
+        wake_tasks={"pin": "wake-task"}, wake_again={"pin"},
+        snapshots={}, wakeups={}, hc_in_flight=set(), swept=False, sweep_task=None)
+    reg = T.shared_registry()
+    orig_runtime = getattr(reg, "runtime", None)
+    try:
+        reg.runtime = old
+        T.Runtime.VERSION = "pin: post-delivery"
+        rt2 = T._runtime()
+        check("pre-delivery reload: the six delivery tables are adopted by reference",
+              rt2.ledger is old.ledger and rt2.flush_tasks is old.flush_tasks
+              and rt2.wake_failures is old.wake_failures and rt2.pending_wakes is old.pending_wakes
+              and rt2.wake_tasks is old.wake_tasks and rt2.wake_again is old.wake_again,
+              (id(rt2.ledger), id(old.ledger), id(rt2.wake_tasks), id(old.wake_tasks)))
+        check("pre-delivery reload: the remaining old state is adopted too",
+              rt2.snapshots is old.snapshots and rt2.wakeups is old.wakeups
+              and rt2.hc_in_flight is old.hc_in_flight and rt2.sweep_task is old.sweep_task
+              and rt2.swept is old.swept, (rt2.snapshots, rt2.wakeups))
+    finally:
+        T.Runtime.VERSION = old_version
+        reg.runtime = orig_runtime
+
 async def scenario_reload_adopts_state():
     """Pin the reload adoption contract: a re-exec with new code must adopt the old
     runtime's state tables by reference, stop its liveness loop, and install itself on
@@ -2313,8 +2475,10 @@ async def scenario_reload_does_not_keep_the_old_registry_class():
 
 async def main():
     for s in [scenario_basic, scenario_fanout, scenario_nudge_and_continue, scenario_nudge_ignored_salvage, scenario_fallback,
+              scenario_child_session_ids_follow_the_turn,
               scenario_terminal_inheritance, scenario_terminal_default_threaded, scenario_terminal_healthcheck_inherits,
               scenario_open_webui_effects_terminal_form,
+              scenario_post_parent_briefing_rules,
               scenario_all_fail, scenario_message_inbox, scenario_cancel, scenario_user_stop, scenario_interrupt,
               scenario_health_check, scenario_health_check_deferral, scenario_health_check_missing, scenario_refusals, scenario_nesting, scenario_delegate_then_wait,
               scenario_orphan_after_restart, scenario_startup_sweep, scenario_ownership_and_tools_surface, scenario_report_midrun, scenario_stall,
@@ -2339,6 +2503,7 @@ async def main():
               scenario_sweep_not_awaited_inline, scenario_viewer_one_request_per_tick,
               scenario_valves_apply_on_next_call, scenario_spawn_reservation_window,
               scenario_reload_bridges_pre_registry_tables, scenario_reload_adopts_state,
+              scenario_reload_bridges_pre_delivery_tables,
               scenario_reload_does_not_keep_the_old_registry_class]:
         print(f"--- {s.__name__}")
         try:
