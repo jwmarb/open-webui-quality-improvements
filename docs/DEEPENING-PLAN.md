@@ -74,7 +74,7 @@ and every installer step function takes `api`. Wave 0 adds adapters, not seams.
 2. **Subagents: assert the index rules through the interface** — LANDED. The offset-sliced node
    harness, which hand-redeclared `hasStatus` and `entryChat` so the shipped copies were never the
    ones under test, is gone. `scenario_viewer_one_request_per_tick` now checks the projection the
-   panel consumes — `_row_json` per run, and the JSON `render_viewer_html` embeds under
+   panel consumes — one row per run (then `_row_json`; deleted in `824129e`, now `RunRegistry.projection`), and the JSON `render_viewer_html` embeds under
    `PANEL_DATA_ID` — and its node harness cuts the IIFE by named function (`entryChat` up to
    `backoff`), so the **shipped** `merge()` and its real helpers run. `node --check` on the emitted
    script is kept — that part is honest.
@@ -203,41 +203,199 @@ checks, not by removing it.
 One module owns what the system remembers about a run: its record, its live task and locks, and the
 parent-side index in chat meta.
 
-**Interface.** `register` · `transition(run_id, status)` · `get` · `for_parent` · `projection`.
+**Status, 2026-11-05: LANDED.** `RunRegistry` (`tool.py:432`) owns the entry
+shape; `register` (`:609`) the write path (cap, keep-policy, its failure modes); `transition`
+(`:670`) the status-plus-persist halves; `for_parent` (`:526`) the tolerant reader; `projection`
+(`:558`) the panel row producer; the `spawn` narrowing (`:1643`, over `DelegationRequest` `:404` /
+`DelegationRefused` `:420`, with the refusal prose in `Tools.refusal_text` `:2409`); structural
+adoption (`_ADOPTED_STATE` deleted; the deny-lists `_PER_GENERATION_STATE` `:2273` and
+`_REGISTRY_DELEGATIONS` `:2276` sit just above `_runtime()` `:2279`); the
+`scenario_valves_apply_on_next_call` pin; the D7 test collapse; and the `AGENTS.md` refresh.
+Every line ref in this section was re-grepped against the frozen tree at `4676d2d`; this is the
+final anchor for wave 1.
+**Interface.** `register` · `transition(run_id, status)` · `get` · `for_parent` · `projection` —
+all landed.
 Callers say "this run is now `done`"; they never name `subagent_runs`, `chat`, `note`, or a cap.
+The recorded resolution for the interface's hole at the `spawn` site is that **`register`
+allocates the run id**, and it is implemented: the reservation block (`if not rec.run_id:`,
+`:630-640`) reads the parent's stored index, calls `make_run_id` over that and the live table
+(`:637`), and enters the record into `runs` and `launching` with no await between allocation and
+entry — `spawn` itself holds no index read (the spawn-narrowing gate, below). `for_parent` cannot
+allocate, because it drops the entries it cannot rehydrate (the `owner != user_id` guard in
+`for_parent` `:547`), while the run-id collision check (`scenario_run_id_collision`) requires a
+bare-string entry with no reachable child to still block its id.
 
-**Absorbs.** Seven module-level helpers (`tool.py:419-473`, four of them 2–3-line pass-throughs);
-`Runtime.index` (`:1377`); `prune_index_entries`'s cap policy (`:468-473`, applied from the `:1388` write path) and the keep-decision comment in `prune` (`:1982-1984`); `create_child_chat`'s
-child-side twin (`:1013-1015`); `load_parent_runs`' re-derivation (`:1401-1414`); `_ADOPTED_STATE`
-and the `hasattr` adoption loop (`:2063-2088`); the JavaScript re-parser (`:736-803`).
+**Absorbs** — the entry-shape, write-path and reader halves landed in `54d96d3` / `db5e9f9` /
+`2f0767d` / `4ba63e3`. The seven helpers are now classmethods on `RunRegistry` (`entry_chat_id`
+`:459` … `prune` `:502`); `entry_note` `:473` and `entry_agent` `:477` have **no callers at all** —
+dead code, not merely test-only — and `entry_status` `:468` was test-only until `_index_write`
+took one at `:601`. So as the move landed all three were unreachable from production, which
+cheapened it and strengthened D7's deletion case.
+`Runtime.index` became `RunRegistry._index_write` (`:589`); the cap policy (`:502-509`, applied
+from the `:606` write path) moved with it; the keep-decision comment exists in both places — a
+copy is in `_index_write` (`:603-605`), and `Runtime.prune` keeps its own (`:2179-2181`).
+`create_child_chat`'s child-side twin is `:1244` (via `RunRegistry.child_meta` `:512`);
+`load_parent_runs`' re-derivation became `RunRegistry.for_parent` (`:526-555`). The **ninth
+Python-side site** — `spawn`'s direct read of the parent index to seed `make_run_id` — is **gone**:
+the id allocation moved into `register`'s reservation block (`:630-640`), so `spawn` no longer
+reads the parent index at all. What the `Absorbs` list used to call "not yet" is now done:
+`_ADOPTED_STATE` and the `hasattr` adoption loop are deleted (structural adoption, `efc0905`).
+The JavaScript re-parser is **not** a Python `projection`; see next.
 
-**The reload rule becomes structural, not enumerated.** Today 16 names are adopted through
-`if hasattr(old, name)` (`:2084-2086`), so a 17th table is silently skipped — and the docstring at
-`:2072` records the crash that already happened: `'Runtime' object has no attribute 'swept'`. The churn
-is on record: `8d10c2e` added `wake_tasks`, `wake_again` and `sweep_task`; `d81bbe2` removed
-`index_dropped`. Nothing verifies completeness. After: reload adopts the registry whole, by reference.
+**The JavaScript re-parser is not absorbed into a Python `projection`.** The panel is a static
+embed whose only live data source is the browser's own `GET /api/v1/chats/<parent_chat_id>` (the
+`fetch` inside `_VIEWER_JS`'s `refresh()`, `:1041`), and `open-webui-subagents/docs/CONTRACT.md:20` pins one
+request per tick — so two readers of the same stored shape must survive, in two languages. ADR-0002's accepted
+cost is a permanent tolerant reader inside each deepened module; here that price is paid twice, once
+per language, and that is the ADR applied, not drift. What the wave delivers is a single
+cross-language assertion against one fixture, not a second Python fold. The honest asymmetry: when
+every entry vanishes the JS row degrades to `unknown` (`:1010`) while the Python `projection` still
+reads `done` from the record, so the "one assertion" clause is achievable for entry-present moments
+only; the vanished-entry moment stays a separate node-only check.
 
-**Tolerance** (ADR-0002): the plain-string index entry keeps loading, inside the registry, behind the
-interface. No caller learns it.
+**The reload rule is structural, not enumerated** — landed (`efc0905`). The enumerated
+`_ADOPTED_STATE` tuple and the `hasattr` adoption loop are deleted; `_runtime()` (`:2279`) now
+adopts every attribute on the old runtime **except** the two deny-lists — `_PER_GENERATION_STATE`
+(`:2273`) and `_REGISTRY_DELEGATIONS` (`:2276`) — so a 17th table is adopted automatically with
+nothing to update, and the trade-off is the other direction: a NEW per-generation name must be
+added to the deny-list, or the adoption carries a stale one. The comment above the deny-lists
+(`:2260-2272`) records the crash that made this necessary: `'Runtime' object has no attribute
+'swept'`. The churn is on record: `8d10c2e` added `wake_tasks`, `wake_again` and `sweep_task`;
+`d81bbe2` removed `index_dropped`. Be precise about what was untested: `_runtime()` itself **does**
+run in the suite (via `Tools._rt_for` → `Tools._rt`, always taking the same-`VERSION` early return
+at `:2290-2291`); what never ran offline is the adoption arm after it. Commit `48715ee` is the
+first execution of that branch. The final form (`293247a`): a reload keeps **this generation's**
+`RunRegistry` and carries the old tables into it by reference (pre-registry runtimes are bridged
+through `adopt_tables` `:696-706`, called from `_runtime` at `:2306`; the old registry's tables are
+carried at `:2321-2323`), never the old registry object — its methods
+belong to the old generation.
 
-**Also in this wave.** `spawn` (`tool.py:1442-1444`) takes `fx` plus **nine** keyword arguments —
-`agent_name`, `task`, `context`, `model`, `user`, `parent_chat_id`, `parent_message_id`, `snapshot`,
-`system_origin` — and returns a tuple whose second element is model-facing prose. Narrow it to a
-delegation request plus who is asking, returning `accepted | refused because`. Today
-`request_health_check` (`:1671-1696`) must re-derive six of those nine from a record plus
-`self.snapshots`, carrying a comment at `:1686-1687` (the `snapshot=` argument of its `spawn` call) warning that the snapshot merge is load-bearing:
+**Tolerance** (ADR-0002) — landed: the plain-string index entry keeps loading, inside the registry,
+behind the interface (`for_parent`). No caller learns it.
+
+**The write path has three failure modes, not one**, and the wave preserves all of them across
+`transition` **and** `register` — the terminal half is no longer one fused call: `_finish` calls
+`transition_status` (`:1840`) and `_after_terminal` then calls `register` with the terminal label
+(`:1850`), while `cancel` (`:2061`) and the stop path in `_drive` (`:1764`) go through
+`transition`, and the launch-failed path (`:1705`) through `transition` with `write_parent=False`.
+The two different-failure-mode policies are the plan's own rule for `LedgerStore`
+stated below (wave 3b): *"Keep both failure modes — they are a policy, not drift — but express them
+once"*; ADR-0002 records the same distinction for the ledger's two adapters — they migrate columns
+"with deliberately different failure modes" (`:14-17`). Concretely: the child write always swallows and logs ("saving run %s
+failed …", `_save` `:587`); the spawn-path index write propagates to `cause="launch-failed"`
+(`propagate_parent=True` at `:1700` — the launch's own write is the one that fails it); and the
+terminal and cancel index writes are caught and logged through **one format string with a threaded
+label** ("could not record %s of %s in its parent", `:648`), with labels "the terminal state"
+(`:1850`) and "the cancellation" (`:2061`, `:1764`), falling back to the generic message at
+`:650-651`.
+The log collapse the planner offered as an acceptable cost was **rejected** — the label threads the
+distinction instead, so both operator-visible strings survive verbatim.
+
+**Also in this wave — LANDED.** `spawn` (`:1643`) now takes `fx` plus a `DelegationRequest` plus
+who is asking, and returns `RunRecord | DelegationRefused` — the started record, or a refusal
+**code**, never prose: the model-facing sentence lives in `Tools.refusal_text` (`:2409`), the one
+place that turns the code into the sentence the model reads. `request_health_check` (`:1869`) is
+the other caller: it builds the `DelegationRequest` from the target record plus `self.snapshots`
+(`:1881-1891`), carrying a comment at `:1887-1888` (the `snapshot=` field) warning that the
+snapshot merge is load-bearing:
 *"a truthy snapshot overwrites the parent's wake context … which the next briefing wake would use."*
-The model-facing prose moves to `Tools`, where the model reads it, and `Limits` is supplied at
-construction instead of being overwritten on every tool call (`Tools._rt:2152-2158`).
+The `spawn` narrowing was on the wave's **critical path, not its tail**: `spawn` was the last
+`subagent_runs` site inside `Runtime` (then `:1600`), so the done-when ("`Runtime` holds no
+`subagent_runs` vocabulary") was uncheckable until it landed. It is now, and the spawn-narrowing
+gate's permanent form is clause 1 of the done-when, below: zero `INDEX_KEY` reads inside `Runtime`
+proves `spawn` no longer reads the parent index directly, and the run-id allocation lives in
+`register`'s reservation block (`:630-640`). `launching` **moved into the registry** —
+`RunRegistry.__init__` owns it (`:455`), `Runtime` exposes a read-only property (`:1609-1611`) — a
+deliberate half-payment of wave 2's done-when ("`launching` is one field of the registry"), in
+exchange for concentrating its hand-edit sites behind one owner: the spawn-side write is now the
+registry's own (`:639`); what stays in `Runtime` is written `:2087` (interrupt), discarded
+`:1708` (spawn) / `:2110` (interrupt), read `:2139` (tick) / `:2242` (reconcile_orphans).
 
-**Deleted, not kept** (D7): the per-helper tests for the four pass-through index helpers; the four
-copies of `T.OpenWebUIEffects = lambda request: fx` (in `scenario_ownership_and_tools_surface`,
-`scenario_report_midrun`, `scenario_forged_chat`, `scenario_sweep_not_awaited_inline`) and the two
-`shared_registry().runtime = rt` monkeypatches (`scenario_forged_chat`,
-`scenario_sweep_not_awaited_inline`) collapse into one fixture. All six survived wave 0 unchanged.
+**`Limits` is held out of wave 1**, the same treatment D5 (the unknown end-reason) got.
+`Tools._rt` (`:2390`) rebuilds `Limits` from `self.valves` on **every** tool call (`:2392-2394`),
+so a valve edited in the Open WebUI UI lands on the next call with no reload; construction-only
+makes it per-generation and needs a reload — a real, operator-visible behaviour change invisible
+to the offline suite. It also collides with structural adoption, since `limits` is per-generation
+(it is in `_PER_GENERATION_STATE`, `:2273`). Wave 1 got only a **pin** that valves apply on the
+next call (`scenario_valves_apply_on_next_call`, `test_tool_runtime.py:2199`), not the move — the
+pin is in the suite (`c8d0b56`).
 
-**Done when** `Runtime` holds no `subagent_runs` vocabulary anywhere, `_ADOPTED_STATE` is gone, and
-`d81bbe2`'s two halves are one assertion on the projection.
+**Deleted, not kept** (D7) — landed: the per-helper tests for the four pass-through index helpers
+(`54d96d3`, alongside the entry-shape landing); the four copies of `T.OpenWebUIEffects = lambda
+request: fx` and the four `shared_registry().runtime = rt` registry writes (two via `reg.runtime = rt`,
+two via the long form) collapsed into one fixture (`fb42768`, test-only). The reload pin (`48715ee`)
+and the deny-list direction (`f0d61cf`) that bracket the structural-adoption work also landed in the
+test file.
+
+**What executing this plan changed about it** — five corrections, each found by running the step rather than
+reading it. They are recorded because the planner's step text is wrong in all five places, and a
+future reader would otherwise re-derive the wrong step. The refs and counts below are as of the
+pre-wave tree (`d81bbe2`); at `4676d2d` `Runtime.save` is gone outright (the step-5 shield fix,
+`4ba63e3`, deleted it) and `scenario_interrupt_vs_finish` patches `rt._after_terminal`, not
+`rt.save`:
+
+- **Step 3 had to re-point seven checks, not five.** `prune_index_entries`, `INDEX_ENTRY_MAX` and
+  `INDEX_NOTE_CHARS` all leave module scope with the helpers, so the three cap checks break in step 3,
+  not step 4. Actual: two checks deleted, seven re-pointed.
+- **Step 4's `save → register` list must not include the launch-failed site** (then `:1504`). That
+  write is child-only today; fusing it inserts a parent write the launch never made.
+- **Step 4 cannot delete `Runtime.save` outright.** `scenario_interrupt_vs_finish` patches `rt.save`,
+  so the name has to survive as a delegation.
+- **Step 5's "no behaviour change for the guarded sites" was false, and this is the one that would
+  have shipped a bug.** Moving both persistence halves into `transition` moved them *outside* the
+  shield, so a cancel racing end-of-turn dropped the briefing and stranded the parent forever.
+  `4ba63e3` keeps terminal persistence inside the shield and scopes parent-write failures.
+- **Assumption 5's "no parent-blob write" was false too.** `update_chat_meta` always performed a
+  row-locked read-modify-write, so "only when the status differs" still cost a write. Fixed with an
+  unchanged-meta early return — which needs a *deep* snapshot; a shallow copy broke 11 runtime checks.
+
+Also corrected: there are **12** `self.save(` sites, not the 11 written into the assumption prose.
+
+**Done when**, as executed checks. Clauses 1-2 are now permanent: they run on every suite run as
+the "done-when 1/2" checks in `tests/test_tool_logic.py` (the concept-level AST port of
+`/tmp/wave1-done-when.sh`, which stays as the by-hand form). The first version of clause 1 grepped
+the literal `subagent_runs` inside `class Runtime` and went silently green when step 6 moved the
+key to `RunRegistry.INDEX_KEY` — a gate a rename can satisfy measures spelling, not the rule; and
+an acceptance bar that cannot fail is decoration, so every extraction is guarded:
+
+1. `Runtime` reads the parent index by **no spelling** — measured over the AST, scoped to the real
+   `ClassDef Runtime` span (`:1562-2246` at `4676d2d`): a span under 100 lines fails the check
+   rather than reporting a count; an `ast.Attribute` read of `INDEX_KEY` and any `ast.Constant`
+   string containing `subagent_run` inside the span are violations; `RECORD_KEY` reads are
+   informational (the two record readers — `lineage_of` `:1632` and `startup_sweep` `:2205` — are
+   required to read through the constant). **Disclosed blind spot:** a module-level alias (`_K =
+   RunRegistry.INDEX_KEY` assigned outside the class, read from inside) is not caught — spelling
+   can never be fully closed; an alias assigned inside `Runtime` is caught, because the
+   assignment's value is itself an attribute read. Zero violations at `4676d2d`; the nine
+   whole-file `subagent_run` occurrences all live outside `Runtime` (the registry's constants and
+   docstrings `:435-447`, `:460`, `:590`; the JavaScript re-parser `:952`, `:1002`), and ADR-0002
+   keeps the plain-string entry loading. This clause is also the **spawn-narrowing gate** (step
+   10): zero `INDEX_KEY` reads inside `Runtime` proves `spawn` no longer reads the parent index
+   directly, and the run-id allocation lives in `register`'s reservation block (`if not
+   rec.run_id:`, `:630-640`).
+2. `_ADOPTED_STATE` is gone *and* no `hasattr(old, …)` adoption site remains — both greps are zero
+   at `4676d2d` (the deny-lists replaced the enumerated manifest; see the reload rule above). The
+   second half is the property that matters: the guarded loop is what silently skipped a 17th table.
+3. A run which **finished and was then pruned** still projects as `done` — a **PROXY** in the
+   permanent gate, kept with the same caveat as the working script: the cross-language check's
+   `all_done_pruned` moment HAND-BUILT the parent meta and never called `register`/`transition`,
+   so deleting its brief+prune lines left the suite green (`57fa7cf` closed that hole by making
+   the agreement check read the registry's own write path; the caveat stands as the reason the
+   proxy is not the clause). What the clause actually needs — and the only bar worth trusting —
+   is the **d81bbe2 canary**, which already lives in the suite as a behavioural test:
+   `scenario_index_status_and_pruning`'s `index: a briefed, pruned run keeps its
+   terminal entry` (`test_tool_runtime.py:1718`) plus the node-gated fold agreement (`viewer: the
+   shipped fold and the registry projection agree on the same parent meta`; on a node-less host
+   the Python-side canary check alone is the bar). `projection()` exists
+   now (`RunRegistry.projection` `:558` — the single row producer feeding both the JSON payload and
+   the noscript rows in `render_viewer_html` `:1079`), so the proxy is evaluable; the canary is the
+   bar.
+4. **Sweep / docs**: `open-webui-subagents/AGENTS.md`'s WHERE TO LOOK table must be re-anchored in
+   the same pass (step 12), not left to drift — done in this sweep at `4676d2d` (`class Runtime`
+   `:1562`, `spawn` `:1643`, `_wake` `:1981`, `prune` `:2170`, `schedule_startup_sweep` `:2214`,
+   `class Tools` `:2353`, plus the new wave-1 symbols: `class RunRegistry` `:432`,
+   `DelegationRequest`/`DelegationRefused` `:404`/`:420`, `Tools.refusal_text` `:2409`, `_runtime`
+   `:2279`, `_PER_GENERATION_STATE`/`_REGISTRY_DELEGATIONS` `:2273`/`:2276`).
 
 ---
 
@@ -265,10 +423,14 @@ enforced across `:1793-1819` (claim, hand-off, release) and `:1964-1969` (the re
 branch", a multi-MB blob mutation, a side-table write **outside** the transaction, then a socket
 event — gets its rules asserted for their rules, not for their column lists.
 
-**Done when** `launching` is one field of the registry rather than six hand-edits — declared `:1356`,
-written `:1492` and `:1890`, discarded `:1507` and `:1913`, read `:1942` and `:2045`, listed in
-`_ADOPTED_STATE:2064` — and `tick` / `prune` / `flush` / `interrupt` each stop iterating several
-tables.
+**Done when** `launching` is one field of the registry rather than hand-edits — and `tick` /
+`prune` / `flush` / `interrupt` each stop iterating several tables. The first half is **half-paid by
+wave 1** (`54d96d3`): `RunRegistry.__init__` owns the set (`:455`), `Runtime` exposes it read-only
+(`:1609-1611`), and a reload carries it (`RunRegistry.adopt_tables`, `:696-706`; `_runtime`
+`:2297-2306`). What remains here is the hand-edit sites that still sit in `Runtime`: written
+`:2087` (interrupt), discarded `:1708` (spawn) / `:2110` (interrupt), read `:2139` (tick) /
+`:2242` (reconcile_orphans) — the spawn-side write is now the registry's own (`:639`). Turning those
+into registry verbs is this wave's work.
 
 ---
 
@@ -424,7 +586,7 @@ interface exist. Delete them; do not stack them.
 
 | Dies | Replaced by |
 | --- | --- |
-| ~~Offset-sliced node harness for `merge()`~~ — **done, wave 0 item 2** | `_row_json` / `render_viewer_html` projection checks, and a node harness that runs the shipped `merge()`, in `scenario_viewer_one_request_per_tick`; registry-projection assertions follow in wave 1 |
+| ~~Offset-sliced node harness for `merge()`~~ — **done, wave 0 item 2** | `RunRegistry.projection` / `render_viewer_html` checks (`_row_json` deleted in `824129e`), and a node harness that runs the shipped `merge()`, in `scenario_viewer_one_request_per_tick`; registry-projection assertions **landed in wave 1** |
 | Tests of the four pass-through index helpers | Registry interface tests |
 | ~~10-module `sys.modules` stub + its `finally` restore~~ — **done, wave 0 item 1** | `fx_host.Host` with `fx_host.install` / `uninstall`, behind `FakeEffects.__getattr__` |
 | ~~`fake_db` and its `_Node` / `_Table` / `_Stmt` / `_Result` / `FakeSession` helpers~~ — **done, wave 0 item 1** | `fx_host`'s `_Statement` / `_Session`, asserted through `host.statements` |
