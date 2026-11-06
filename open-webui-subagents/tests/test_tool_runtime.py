@@ -2448,6 +2448,39 @@ async def scenario_reload_bridges_pre_delivery_tables():
         T.Runtime.VERSION = old_version
         reg.runtime = orig_runtime
 
+async def scenario_reload_bridges_pre_wake_tables():
+    """A runtime built BEFORE the wake tables landed (wake_tasks / wake_again /
+    wake_failures, added with the wake-retry work) keeps ledger / flush_tasks /
+    pending_wakes as plain attributes and has NO wake tables at all. A direct
+    live reload from such a generation must not raise AttributeError in the
+    bridge: the three tables that exist are adopted by reference, and the three
+    that do not start empty — exactly what a fresh Delivery.__init__ gives them.
+    (scenario_reload_bridges_pre_delivery_tables supplies all six, so it cannot
+    catch the missing-attribute form.)"""
+    old_version = T.Runtime.VERSION
+    old = types.SimpleNamespace(
+        VERSION="pin: pre-wake-tables",
+        registry=T.RunRegistry(None),
+        ledger={"pin": "ledger"}, flush_tasks={"pin": "flush"},
+        pending_wakes={"pin": ("u1", 0.0, object())},
+        snapshots={}, wakeups={}, hc_in_flight=set(), swept=True, sweep_task=object())
+    reg = T.shared_registry()
+    orig_runtime = getattr(reg, "runtime", None)
+    try:
+        reg.runtime = old
+        T.Runtime.VERSION = "pin: post-wake-tables"
+        rt2 = T._runtime()
+        check("pre-wake-tables reload: the bridge carries the existing tables by reference",
+              rt2.ledger is old.ledger and rt2.flush_tasks is old.flush_tasks
+              and rt2.pending_wakes is old.pending_wakes,
+              (id(rt2.ledger), id(old.ledger), id(rt2.pending_wakes), id(old.pending_wakes)))
+        check("pre-wake-tables reload: the missing wake tables start empty, as a fresh Delivery.__init__ gives them",
+              rt2.wake_tasks == {} and rt2.wake_again == set() and rt2.wake_failures == {},
+              (rt2.wake_tasks, rt2.wake_again, rt2.wake_failures))
+    finally:
+        T.Runtime.VERSION = old_version
+        reg.runtime = orig_runtime
+
 async def scenario_reload_adopts_state():
     """Pin the reload adoption contract: a re-exec with new code must adopt the old
     runtime's state tables by reference, stop its liveness loop, and install itself on
@@ -2494,7 +2527,8 @@ async def scenario_reload_adopts_state():
         await asyncio.sleep(0.01)  # let the cancelled liveness task process the cancellation
         # The deny-list is the literal complement of tool.py's _PER_GENERATION_STATE,
         # not a read of it: __init__ sets 11 attributes, _PER_GENERATION_STATE enumerates
-        # four, and the adopted set is the rest (verified by AST). A pin that derived the
+        # four, registry and delivery are rebuilt (their tables are carried by
+        # reference), and the adopted set is the rest. A pin that derived the
         # list from the thing it tests would pass by measuring nothing.
         deny = frozenset({"clock", "limits", "ticking", "liveness_task"})
         # The registry OBJECT is deliberately not carried (its class is the old
@@ -2772,6 +2806,7 @@ async def main():
               scenario_valves_apply_on_next_call, scenario_spawn_reservation_window,
               scenario_reload_bridges_pre_registry_tables, scenario_reload_adopts_state,
               scenario_reload_bridges_pre_delivery_tables, scenario_delivery_owns_the_tables,
+              scenario_reload_bridges_pre_wake_tables,
               scenario_reload_does_not_keep_the_old_registry_class,
               scenario_reload_does_not_keep_the_old_delivery_class]:
         print(f"--- {s.__name__}")

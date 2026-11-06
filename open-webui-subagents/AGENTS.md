@@ -6,13 +6,14 @@ Port of pi's herdr-backed subagent system (docs/DESIGN.md:3-5) that replaces Ope
 ## WHERE TO LOOK
 | Want to know | Where |
 | --- | --- |
-| Model-facing tool surface (`subagent`, `subagent_tasks`, `subagent_report`) + Valves | tool.py:2544 (`class Tools`; refusal prose in `refusal_text` :2600) |
+| Model-facing tool surface (`subagent`, `subagent_tasks`, `subagent_report`) + Valves | tool.py:2562 (`class Tools`; refusal prose in `refusal_text` :2618) |
 | Run memory (record, entry shape, write path, tolerant reader, panel projection) | tool.py:432 (`class RunRegistry`; `register` :609, `transition` :670, `get` :523, `for_parent` :526, `projection` :558) |
 | Delegation request / refusal types | tool.py:404 (`DelegationRequest`), :420 (`DelegationRefused`) |
-| Runtime (spawn, answer gate, prune, sweep) | tool.py:1893 (`Runtime`), `spawn` :1996, `prune` :2337, `schedule_startup_sweep` :2379 |
-| Briefing/wake tables + pipeline (ledger, flush, wake, tick, settled) | tool.py:1035 (`class Delivery`; `enqueue` :1078, `flush` :1106, `wake` :1157, `tick` :1216, `settled` :1224, `briefing_meta` :1232, `attach_point` :1249) |
-| Process-wide runtime + structural reload adoption | tool.py:2453 (`_runtime`), :2443 (`_PER_GENERATION_STATE`), :2446 (`_REGISTRY_DELEGATIONS`), :2450 (`_DELIVERY_DELEGATIONS`) |
-| Host-side effects (all DB/model access) | tool.py:1449 (`OpenWebUIEffects`; `load_agents` :1459, `chat_meta` :1513, `update_chat_meta` :1544, `recent_assistant_texts` :1751) |
+| Runtime (spawn, answer gate, prune, sweep) | tool.py:1896 (`Runtime`), `spawn` :1999, `prune` :2340, `schedule_startup_sweep` :2382 |
+| Briefing/wake tables + pipeline (ledger, flush, wake, tick, settled) | tool.py:1035 (`class Delivery`; `enqueue` :1078, `flush` :1106, `wake` :1157, `tick` :1219, `settled` :1227, `briefing_meta` :1235, `attach_point` :1252) |
+| Child session (one run's transcript: open, append, run, fallback, tail) | tool.py:731 (`class ChildSession`; `run_with_fallback` :769, `terminal_candidates` :817) |
+| Process-wide runtime + structural reload adoption | tool.py:2456 (`_runtime`), :2446 (`_PER_GENERATION_STATE`), :2449 (`_REGISTRY_DELEGATIONS`), :2453 (`_DELIVERY_DELEGATIONS`) |
+| Host-side effects (all DB/model access) | tool.py:1452 (`OpenWebUIEffects`; `load_agents` :1462, `chat_meta` :1516, `update_chat_meta` :1547, `recent_assistant_texts` :1754) |
 | Global filter (tool attachment + finish_reason recording) | filter.py:49 (`class Filter`) |
 | Installer | install.py:743 (`main`), install.py:639 (`parse_args`) |
 | Agent prompts + frontmatter (editable) | agents/{researcher,worker,reviewer,healthcheck}.md |

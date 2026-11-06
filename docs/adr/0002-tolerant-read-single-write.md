@@ -29,7 +29,7 @@ here, for three reasons:
    re-runnable precisely because nothing it does is one-way. A migrated row that a rollback leaves
    behind, read by code that assumes the old shape (or vice versa), is worse than either shape.
 3. **Half-finished rollouts are normal here.** Runs are in flight across a plugin reload — that is
-   the entire reason `_runtime()` adopts state by reference (`tool.py:2067-2090`). Code that cannot
+   the entire reason `_runtime()` adopts state by reference (`tool.py:2456-2537`). Code that cannot
    read what a still-running older generation wrote is not safe to deploy.
 
 ## Decision

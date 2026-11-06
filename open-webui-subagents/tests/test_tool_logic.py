@@ -368,6 +368,20 @@ delivery_table_sites = [n.lineno for n in ast.walk(rt_cls)
 check("wave-2 done-when: Runtime touches no delivery table",
       not delivery_table_sites, f"{len(delivery_table_sites)} site(s): " + ", ".join(f":{ln}" for ln in delivery_table_sites[:10]))
 
+# Clause 7 (wave 2, concept-level companion to clause 4): Runtime makes no
+# turn-verb calls at all — the fx calls create_child_chat / append_turn /
+# run_turn / retarget_turn are ChildSession's, not Runtime's. Clause 4 is
+# spelling-level (renaming the ids satisfies it); this gate counts call sites,
+# so re-threading a turn call through Runtime under any id name shows here.
+# DISCLOSED BLIND SPOT: only calls are counted — passing a bound verb as a
+# value (fx.run_turn without invoking it) satisfies this gate.
+TURN_VERBS = ("create_child_chat", "append_turn", "run_turn", "retarget_turn")
+turn_verb_calls = ([n.lineno for n in ast.walk(rt_cls)
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                    and n.func.attr in TURN_VERBS] if rt_cls else [])
+check("wave-2 done-when: Runtime makes no turn-verb calls (the fx turn verbs are ChildSession's)",
+      not turn_verb_calls, f"{len(turn_verb_calls)} site(s): " + ", ".join(f":{ln}" for ln in turn_verb_calls[:10]))
+
 # --- delivery: the post_parent_briefing rules as pure classmethods ------------
 if hasattr(T, "Delivery") and hasattr(T.Delivery, "briefing_meta"):
     check("delivery: briefing_meta single run + idle parent is the exact meta dict",
