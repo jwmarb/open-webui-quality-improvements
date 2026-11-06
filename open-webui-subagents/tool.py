@@ -62,7 +62,7 @@ REVIVAL_WINDOW_SECONDS = 6 * 60
 AGENT_CACHE_TTL_SECONDS = 30.0   # agent definitions are re-read at most this often
 META_CHUNK_SIZE = 500            # Chat.id.in_(chunk) per statement
 HEALTHCHECK_TRANSCRIPT_LIMIT = 40    # side-table messages for a health-check brief
-WAKE_ROUNDS = 3                  # follow-up wakes after one that was busy (see _wake)
+WAKE_ROUNDS = 3                  # follow-up wakes after one that was busy (see Delivery.wake)
 
 
 TERMINAL = ("done", "failed", "cancelled")
@@ -1030,6 +1030,8 @@ def compose_briefing(notices: list[Notice], runs: dict[str, RunRecord], max_outp
     parent = next((runs[m].parent_chat_id for m in mentioned if m in runs), None)
     still = [r for r in runs.values() if r.status == "running" and r.parent_chat_id == parent and r.run_id not in mentioned]
     return render_briefing(blocks, still), mentioned, held
+
+
 class Delivery:
     """Owns the six briefing/wake tables — the coalescing ledger, the flush
     tasks, and the wake bookkeeping — and the behaviour on top of them: the
@@ -1058,7 +1060,7 @@ class Delivery:
         self.flush_tasks: dict[str, asyncio.Task] = {}
         self.wake_failures: dict[str, int] = {}
         self.pending_wakes: dict[str, tuple[str, float, Any]] = {}  # parent -> (owner, due, effects)
-        self.wake_tasks: dict[str, asyncio.Task] = {}   # parent -> the ONE in-flight wake (see _wake)
+        self.wake_tasks: dict[str, asyncio.Task] = {}   # parent -> the ONE in-flight wake (see wake)
         self.wake_again: set[str] = set()               # parent -> a briefing landed during that wake
 
     def adopt_tables(self, ledger, flush_tasks, wake_tasks, wake_again, wake_failures, pending_wakes) -> None:
@@ -1211,11 +1213,11 @@ class Delivery:
     def mark_briefed(self, run_ids) -> None:
         self.ledger.mark_briefed(run_ids)
 
-    async def tick(self, now: float) -> None:
-        for parent in self.ledger.due(now):
+    async def tick(self) -> None:
+        for parent in self.ledger.due(self._rt.clock()):
             await self.flush(parent)
         for parent, (owner, at, wfx) in list(self.pending_wakes.items()):
-            if at <= now:
+            if at <= self._rt.clock():
                 self.pending_wakes.pop(parent, None)
                 await self.wake(owner, parent, wfx)
 
@@ -2327,7 +2329,7 @@ class Runtime:
                         and idle >= self.limits.stall_seconds and not await fx.is_active(rec.child_chat_id)):
                     rec.stall_checked = True
                     await self.request_health_check(rec, fx, f"no activity for {fmt_duration(idle)}")
-            await self.delivery.tick(now)
+            await self.delivery.tick()
             self.prune()
         finally:
             self.ticking = False

@@ -2397,6 +2397,11 @@ async def scenario_reload_bridges_pre_registry_tables():
               rt2.runs is old.runs and rt2.tasks is old.tasks and rt2.effects is old.effects
               and rt2.locks is old.locks and rt2.launching is old.launching,
               (rt2.runs, rt2.tasks, rt2.effects, rt2.locks, rt2.launching))
+        check("reload bridge: the six delivery tables are adopted by reference too",
+              rt2.ledger is old.ledger and rt2.flush_tasks is old.flush_tasks
+              and rt2.wake_tasks is old.wake_tasks and rt2.wake_again is old.wake_again
+              and rt2.wake_failures is old.wake_failures and rt2.pending_wakes is old.pending_wakes,
+              (id(rt2.ledger), id(old.ledger)))
         check("reload bridge: the new runtime reads the old run through the registry",
               list(rt2.registry.runs) == ["sub-old"] and rt2.runs.get("sub-old") == "record",
               list(rt2.runs))
@@ -2692,6 +2697,10 @@ async def scenario_reload_does_not_keep_the_old_delivery_class():
     rt1.limits = T.Limits(liveness_seconds=3600, stall_seconds=3600)
     old_del = _OldDelivery(rt1)
     old_del.ledger.enqueue("parent", T.Notice("sub-0dd0", "done"), 1.0)
+    rt1.registry.runs["sub-0dd0"] = T.RunRecord(run_id="sub-0dd0", agent="researcher", model_id="subagent-researcher",
+                                                task="t", owner_user_id="u1", parent_chat_id="parent",
+                                                parent_message_id=None, child_chat_id="child-old", lineage=[],
+                                                status="done", started_at=1.0, finished_at=2.0)
     rt1.delivery = old_del
 
     reg = T.shared_registry()
@@ -2709,6 +2718,16 @@ async def scenario_reload_does_not_keep_the_old_delivery_class():
               and rt2.wake_tasks is old_del.wake_tasks and rt2.wake_again is old_del.wake_again
               and rt2.wake_failures is old_del.wake_failures
               and rt2.pending_wakes is old_del.pending_wakes, list(rt2.ledger.pending))
+        _, fx = fresh(answer("<result>x</result>"))
+        rt2.ledger.window = 0.05
+        rec, err = await spawn(rt2, fx)
+        check("reload: a spawn after a cross-generation reload enqueues through the new delivery",
+              rec is not None and err == "", err)
+        await settle(rt2, fx)
+        check("reload: the carried pending notice is delivered by the new-generation delivery",
+              len(fx.briefings) == 1
+              and set(fx.briefings[0]["run_ids"]) == {"sub-0dd0", rec.run_id},
+              fx.briefings)
     finally:
         if rt2 is not None:
             for t in (rt2.liveness_task, rt2.sweep_task):

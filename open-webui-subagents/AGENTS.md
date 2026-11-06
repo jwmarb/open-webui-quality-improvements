@@ -6,12 +6,13 @@ Port of pi's herdr-backed subagent system (docs/DESIGN.md:3-5) that replaces Ope
 ## WHERE TO LOOK
 | Want to know | Where |
 | --- | --- |
-| Model-facing tool surface (`subagent`, `subagent_tasks`, `subagent_report`) + Valves | tool.py:2353 (`class Tools`; refusal prose in `refusal_text` :2409) |
+| Model-facing tool surface (`subagent`, `subagent_tasks`, `subagent_report`) + Valves | tool.py:2544 (`class Tools`; refusal prose in `refusal_text` :2600) |
 | Run memory (record, entry shape, write path, tolerant reader, panel projection) | tool.py:432 (`class RunRegistry`; `register` :609, `transition` :670, `get` :523, `for_parent` :526, `projection` :558) |
 | Delegation request / refusal types | tool.py:404 (`DelegationRequest`), :420 (`DelegationRefused`) |
-| Runtime (spawn, answer gate, wake, prune, sweep) | tool.py:1562 (`Runtime`), `spawn` :1643, `_wake` :1981, `prune` :2170, `schedule_startup_sweep` :2214 |
-| Process-wide runtime + structural reload adoption | tool.py:2279 (`_runtime`), :2273 (`_PER_GENERATION_STATE`), :2276 (`_REGISTRY_DELEGATIONS`) |
-| Host-side effects (all DB/model access) | tool.py:1104 (`OpenWebUIEffects`; `load_agents` :1114, `chat_meta` :1168, `update_chat_meta` :1199, `recent_assistant_texts` :1407) |
+| Runtime (spawn, answer gate, prune, sweep) | tool.py:1893 (`Runtime`), `spawn` :1996, `prune` :2337, `schedule_startup_sweep` :2379 |
+| Briefing/wake tables + pipeline (ledger, flush, wake, tick, settled) | tool.py:1035 (`class Delivery`; `enqueue` :1078, `flush` :1106, `wake` :1157, `tick` :1216, `settled` :1224, `briefing_meta` :1232, `attach_point` :1249) |
+| Process-wide runtime + structural reload adoption | tool.py:2453 (`_runtime`), :2443 (`_PER_GENERATION_STATE`), :2446 (`_REGISTRY_DELEGATIONS`), :2450 (`_DELIVERY_DELEGATIONS`) |
+| Host-side effects (all DB/model access) | tool.py:1449 (`OpenWebUIEffects`; `load_agents` :1459, `chat_meta` :1513, `update_chat_meta` :1544, `recent_assistant_texts` :1751) |
 | Global filter (tool attachment + finish_reason recording) | filter.py:49 (`class Filter`) |
 | Installer | install.py:743 (`main`), install.py:639 (`parse_args`) |
 | Agent prompts + frontmatter (editable) | agents/{researcher,worker,reviewer,healthcheck}.md |
