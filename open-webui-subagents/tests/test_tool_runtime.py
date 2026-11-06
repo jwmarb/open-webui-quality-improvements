@@ -407,6 +407,48 @@ async def scenario_child_session_holds_the_ids():
           (fx.calls[-1].get("um"), fx.calls[-1].get("am"), outcome))
 
 
+async def scenario_child_session_fallback_retargets_same_turn():
+    """The fallback dance lives on ChildSession: run_with_fallback retargets the
+    SAME turn (the session's assistant message) to the next model, mutating the
+    record's model_index and appending the fallback report exactly as the turn
+    loop did. transcript_tail() reads the side table.
+    (Guarded: run_with_fallback/transcript_tail land in step 3.)"""
+    if not hasattr(T, "ChildSession") or not hasattr(T.ChildSession, "run_with_fallback"):
+        check("fallback dance: T.ChildSession.run_with_fallback exists", False,
+              "no run_with_fallback on ChildSession")
+        return
+    rt, fx = fresh(lambda r, m, msgs: {"error": "upstream 502"} if m != "backup"
+                   else {"text": "<result>from backup</result>"},
+                   models=[agent_model("researcher", fallbacks=["backup"])])
+    rec = T.RunRecord(run_id="sub-2345", agent="researcher", model_id="subagent-researcher", task="t",
+                      owner_user_id="u1", parent_chat_id="parent", parent_message_id="a0",
+                      child_chat_id="child-fb", lineage=[],
+                      fallback_chain=["subagent-researcher", "backup"])
+    s = T.ChildSession(rec, fx)
+    msgs = await s.open("do the thing", "subagent-researcher")
+    am = s.assistant_id
+    agent = T.find_agent(await fx.load_agents(), "subagent-researcher")
+    outcome = await s.run_with_fallback(agent, msgs, ["subagents"], rt.limits, rt.clock)
+    check("fallback dance: the result came from the backup model",
+          outcome["text"] == "<result>from backup</result>" and rec.model_index == 1, (outcome, rec.model_index))
+    check("fallback dance: the retry reuses the same turn (no new user message)",
+          [c["um"] for c in fx.calls] == [s.user_message_id] * len(fx.calls)
+          and [c["am"] for c in fx.calls] == [am] * len(fx.calls)
+          and all(c["n_messages"] == 1 for c in fx.calls),
+          [(c["um"], c["am"], c["n_messages"]) for c in fx.calls])
+    check("fallback dance: the retargeted assistant message carries the backup model",
+          fx.chats["child-fb"].chat["history"]["messages"][am]["model"] == "backup",
+          fx.chats["child-fb"].chat["history"]["messages"][am])
+    check("fallback dance: the report is the exact fallback string",
+          rec.reports[-1]["message"] == "[fallback] subagent-researcher failed (upstream 502); retrying on backup"
+          and rec.reports[-1]["system"] is True, rec.reports[-1])
+    tail = await s.transcript_tail()
+    check("fallback dance: transcript_tail() returns the side-table rows, no blob read",
+          len(tail) >= 1
+          and any(m.get("content") == "<result>from backup</result>" for m in tail if m.get("role") == "assistant")
+          and fx.child_messages_calls == 0, (tail, fx.child_messages_calls))
+
+
 async def scenario_all_fail():
     rt, fx = fresh(lambda r, m, msgs: {"error": "boom"}, models=[agent_model("researcher"), agent_model("healthcheck")])
     rec, _ = await spawn(rt, fx)
@@ -1951,7 +1993,7 @@ async def scenario_cheap_transcript_reads():
     check("finish: the answer came from the side table, with no full chat read",
           rec.result and "the answer" in rec.result and fx.side_table_reads >= 1
           and fx.child_messages_calls == 0, (fx.side_table_reads, fx.child_messages_calls))
-    tail = await rt._transcript_tail(rec, fx)
+    tail = await T.ChildSession(rec, fx).transcript_tail()
     check("health-check excerpt: the transcript tail comes from the side table too",
           fx.child_messages_calls == 0 and len(tail) >= 1, (tail, fx.child_messages_calls))
 
@@ -2568,6 +2610,7 @@ async def main():
     for s in [scenario_basic, scenario_fanout, scenario_nudge_and_continue, scenario_nudge_ignored_salvage, scenario_fallback,
               scenario_child_session_ids_follow_the_turn,
               scenario_child_session_holds_the_ids,
+              scenario_child_session_fallback_retargets_same_turn,
               scenario_terminal_inheritance, scenario_terminal_default_threaded, scenario_terminal_healthcheck_inherits,
               scenario_open_webui_effects_terminal_form,
               scenario_post_parent_briefing_rules,

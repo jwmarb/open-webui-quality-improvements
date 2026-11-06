@@ -743,6 +743,53 @@ class ChildSession:
         """Reset the session's errored assistant message so the same turn can be retried."""
         await self.fx.retarget_turn(self.rec.child_chat_id, self.assistant_id, model_id)
 
+    async def run_with_fallback(self, agent: AgentDefinition, messages: list[dict], tool_ids: list[str],
+                                limits: Limits, clock: Callable[[], float]) -> dict:
+        """One turn with the fallback dance: on a model error, retarget the SAME
+        turn (the session's assistant message) to the next model in the record's
+        chain, until one answers, the chain is exhausted, or the run stopped.
+        Mutates rec.model_index and appends the fallback report, as the turn
+        loop did."""
+        rec = self.rec
+        while True:
+            model_id = rec.fallback_chain[rec.model_index]
+            # The preset applies its own prompt; any other model (an override or a fallback) must be given it.
+            system = agent.system_prompt if model_id != agent.model_id else ""
+            outcome = await self.run(model_id, messages, tool_ids, agent, limits, system)
+            if not outcome["error"] or rec.model_index + 1 >= len(rec.fallback_chain) or rec.status != "running":
+                return outcome
+            rec.model_index += 1
+            rec.reports.append({"at": clock(), "message": f"[fallback] {model_id} failed ({outcome['error']}); retrying on {rec.fallback_chain[rec.model_index]}", "system": True})
+            await self.retarget(rec.fallback_chain[rec.model_index])
+
+    async def assistant_texts(self, limit: int) -> list[str]:
+        """Visible assistant texts of the child, OLDEST first (see extract_run_result).
+
+        The `chat_message` side table holds them without touching the chat blob; the
+        full read stays as the fallback for chats the side table does not know.
+        """
+        try:
+            texts = await self.fx.recent_assistant_texts(self.rec.child_chat_id, limit)
+        except Exception:
+            log.exception("subagents: side-table read for %s failed; reading the chat", self.rec.run_id)
+            texts = []
+        if texts:
+            return texts
+        return [visible_text_of(m) for m in await self.fx.child_messages(self.rec.child_chat_id)
+                if m.get("role") == "assistant"]
+
+    async def transcript_tail(self) -> list[dict]:
+        """The end of the child transcript for a health-check brief, side table first."""
+        try:
+            rows = await self.fx.recent_transcript(self.rec.child_chat_id, HEALTHCHECK_TRANSCRIPT_LIMIT)
+        except Exception:
+            log.exception("subagents: side-table transcript read for %s failed; reading the chat",
+                          self.rec.run_id)
+            rows = []
+        if rows:
+            return rows
+        return await self.fx.child_messages(self.rec.child_chat_id)
+
     @staticmethod
     def terminal_candidates(inherited: Optional[str], default: str) -> list[str]:
         """The terminal ids a turn may attach, in preference order (inherited first,
@@ -1770,7 +1817,7 @@ class Runtime:
         try:
             while rec.status == "running":
                 rec.turns += 1
-                outcome = await self._turn_with_fallback(rec, agent, fx, session, messages, tool_ids)
+                outcome = await session.run_with_fallback(agent, messages, tool_ids, self.limits, self.clock)
                 rec.last_activity_at = self.clock()
                 if rec.status != "running":
                     return  # cancelled while the turn ran
@@ -1835,49 +1882,9 @@ class Runtime:
             rec.last_activity_at = self.clock()  # waiting on delegated work is not a stall
         return bool(rec.inbox)
 
-    async def _turn_with_fallback(self, rec, agent, fx, session, messages, tool_ids) -> dict:
-        while True:
-            model_id = rec.fallback_chain[rec.model_index]
-            # The preset applies its own prompt; any other model (an override or a fallback) must be given it.
-            system = agent.system_prompt if model_id != agent.model_id else ""
-            outcome = await session.run(model_id, messages, tool_ids, agent, self.limits, system)
-            if not outcome["error"] or rec.model_index + 1 >= len(rec.fallback_chain) or rec.status != "running":
-                return outcome
-            rec.model_index += 1
-            rec.reports.append({"at": self.clock(), "message": f"[fallback] {model_id} failed ({outcome['error']}); retrying on {rec.fallback_chain[rec.model_index]}", "system": True})
-            await session.retarget(rec.fallback_chain[rec.model_index])
-
-    async def _assistant_texts(self, rec: RunRecord, fx) -> list[str]:
-        """Visible assistant texts of a child, OLDEST first (see extract_run_result).
-
-        The `chat_message` side table holds them without touching the chat blob; the
-        full read stays as the fallback for chats the side table does not know.
-        """
-        try:
-            texts = await fx.recent_assistant_texts(rec.child_chat_id, self.limits.max_turns + 4)
-        except Exception:
-            log.exception("subagents: side-table read for %s failed; reading the chat", rec.run_id)
-            texts = []
-        if texts:
-            return texts
-        return [visible_text_of(m) for m in await fx.child_messages(rec.child_chat_id)
-                if m.get("role") == "assistant"]
-
-    async def _transcript_tail(self, rec: RunRecord, fx) -> list[dict]:
-        """The end of a child transcript for a health-check brief, side table first."""
-        try:
-            rows = await fx.recent_transcript(rec.child_chat_id, HEALTHCHECK_TRANSCRIPT_LIMIT)
-        except Exception:
-            log.exception("subagents: side-table transcript read for %s failed; reading the chat",
-                          rec.run_id)
-            rows = []
-        if rows:
-            return rows
-        return await fx.child_messages(rec.child_chat_id)
-
 
     async def _finish(self, rec: RunRecord, fx, status: str, *, cause: Optional[str] = None, last_truncated: bool) -> None:
-        texts = await self._assistant_texts(rec, fx)
+        texts = await ChildSession(rec, fx).assistant_texts(self.limits.max_turns + 4)
         agent_prompt = await self._agent_prompt(rec, fx)   # cached agent definitions, resolved by model_id
 
         reports = [r["message"] for r in rec.reports if not r.get("system")]
@@ -1922,7 +1929,7 @@ class Runtime:
             return True
         self.hc_in_flight.add(target.run_id)
         try:
-            excerpt = transcript_excerpt(await self._transcript_tail(target, fx))
+            excerpt = transcript_excerpt(await ChildSession(target, fx).transcript_tail())
             user = {"id": target.owner_user_id}
             hc = await self.spawn(fx, DelegationRequest(
                 agent_name=HEALTHCHECK_AGENT,
