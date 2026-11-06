@@ -705,6 +705,55 @@ class RunRegistry:
         self.locks = locks
         self.launching = launching
 
+class ChildSession:
+    """The turn pair of one child session: the user/assistant message ids the
+    current turn is written into, and the effects calls a turn makes.
+    Runtime no longer threads um/am through its methods — the session holds
+    them, and it is the only caller (from Runtime) of fx.create_child_chat,
+    fx.append_turn, fx.run_turn and fx.retarget_turn."""
+
+    def __init__(self, rec: RunRecord, fx) -> None:
+        self.rec = rec
+        self.fx = fx
+        self.user_message_id: Optional[str] = None
+        self.assistant_id: Optional[str] = None
+
+    async def open(self, prompt: str, model_id: str) -> list[dict]:
+        """Create the child chat; seed the session's ids from the messages it holds."""
+        self.user_message_id, self.assistant_id = await self.fx.create_child_chat(self.rec, prompt, model_id)
+        return [{"role": "user", "content": prompt}]
+
+    async def append(self, prompt: str, model_id: str) -> list[dict]:
+        """Append a user + empty assistant turn after the current leaf; move the ids."""
+        self.user_message_id, self.assistant_id, messages = await self.fx.append_turn(
+            self.rec.child_chat_id, prompt, model_id)
+        return messages
+
+    async def run(self, model_id: str, messages: list[dict], tool_ids: list[str],
+                  agent: AgentDefinition, limits: Limits, system: str) -> dict:
+        """One model turn into the session's own pair — the exact arguments the
+        turn loop used to build around its threaded um/am."""
+        return await self.fx.run_turn(self.rec, model_id, self.user_message_id, self.assistant_id,
+                                      messages, tool_ids, agent.skill_ids, agent.filter_ids,
+                                      limits.max_iterations, system,
+                                      features=agent_features(agent, await self.fx.code_interpreter_engine()),
+                                      default_terminal=limits.default_terminal)
+
+    async def retarget(self, model_id: str) -> None:
+        """Reset the session's errored assistant message so the same turn can be retried."""
+        await self.fx.retarget_turn(self.rec.child_chat_id, self.assistant_id, model_id)
+
+    @staticmethod
+    def terminal_candidates(inherited: Optional[str], default: str) -> list[str]:
+        """The terminal ids a turn may attach, in preference order (inherited first,
+        then the configured default): values stripped, empties dropped, order kept.
+        OpenWebUIEffects.run_turn iterates it and attaches the first usable id."""
+        out = []
+        for value in (inherited, default):
+            candidate = (value or "").strip()
+            if candidate:
+                out.append(candidate)
+        return out
 
 # --- rendering --------------------------------------------------------------
 
@@ -1356,9 +1405,8 @@ class OpenWebUIEffects:
         # as an HTTP 503. Inherit the parent's terminal, fall back to the configured default, and
         # attach only a terminal the run's owner can actually use, so a stale, disabled, or
         # access-restricted id degrades to "no terminal" instead of failing the turn.
-        for candidate in (rec.terminal_id, default_terminal):
-            candidate = (candidate or "").strip()
-            if candidate and await self._terminal_usable(user, candidate):
+        for candidate in ChildSession.terminal_candidates(rec.terminal_id, default_terminal):
+            if await self._terminal_usable(user, candidate):
                 form["terminal_id"] = candidate
                 break
         await self.request.app.state.CHAT_COMPLETION_HANDLER(req, form, user=user)
@@ -1696,10 +1744,11 @@ class Runtime:
             self.effects[rec.run_id] = fx
             if parent_chat_id not in self.snapshots or request.snapshot:
                 self.snapshots[parent_chat_id] = request.snapshot
-            um, am = await fx.create_child_chat(rec, prompt, chain[0])
+            session = ChildSession(rec, fx)
+            messages = await session.open(prompt, chain[0])
             await self.registry.register(rec, fx, propagate_parent=True)
             self.tasks[rec.run_id] = await fx.start_task(
-                rec.child_chat_id, self._drive(rec, agent, fx, um, am, [{"role": "user", "content": prompt}]))
+                rec.child_chat_id, self._drive(rec, agent, fx, session, messages))
         except Exception as exc:
             rec.error = str(exc)
             await self.registry.transition(rec.run_id, "failed", cause="launch-failed", fx=fx, write_parent=False)
@@ -1714,14 +1763,14 @@ class Runtime:
 
     # --- the turn loop ----------------------------------------------------
 
-    async def _drive(self, rec: RunRecord, agent: AgentDefinition, fx, um: str, am: str,
+    async def _drive(self, rec: RunRecord, agent: AgentDefinition, fx, session: ChildSession,
                      messages: list[dict]) -> None:
         """The turn loop: run a turn, then decide (inbox / continue / nudge / finish / error). One per run task."""
         tool_ids = list(dict.fromkeys([*agent.tool_ids, TOOL_ID]))
         try:
             while rec.status == "running":
                 rec.turns += 1
-                outcome = await self._turn_with_fallback(rec, agent, fx, um, am, messages, tool_ids)
+                outcome = await self._turn_with_fallback(rec, agent, fx, session, messages, tool_ids)
                 rec.last_activity_at = self.clock()
                 if rec.status != "running":
                     return  # cancelled while the turn ran
@@ -1757,7 +1806,7 @@ class Runtime:
                 elif kind == "nudge":
                     rec.nudges += 1
                 await self.registry.register(rec, fx)
-                um, am, messages = await fx.append_turn(rec.child_chat_id, follow, rec.fallback_chain[rec.model_index])
+                messages = await session.append(follow, rec.fallback_chain[rec.model_index])
         except asyncio.CancelledError:
             if rec.status == "running" and rec.cause != "interrupted":
                 # stop_item_tasks without our cancel(): e.g. the user pressed stop in the child chat.
@@ -1786,20 +1835,17 @@ class Runtime:
             rec.last_activity_at = self.clock()  # waiting on delegated work is not a stall
         return bool(rec.inbox)
 
-    async def _turn_with_fallback(self, rec, agent, fx, um, am, messages, tool_ids) -> dict:
+    async def _turn_with_fallback(self, rec, agent, fx, session, messages, tool_ids) -> dict:
         while True:
             model_id = rec.fallback_chain[rec.model_index]
             # The preset applies its own prompt; any other model (an override or a fallback) must be given it.
             system = agent.system_prompt if model_id != agent.model_id else ""
-            outcome = await fx.run_turn(rec, model_id, um, am, messages, tool_ids, agent.skill_ids, agent.filter_ids,
-                                        self.limits.max_iterations, system,
-                                        features=agent_features(agent, await fx.code_interpreter_engine()),
-                                        default_terminal=self.limits.default_terminal)
+            outcome = await session.run(model_id, messages, tool_ids, agent, self.limits, system)
             if not outcome["error"] or rec.model_index + 1 >= len(rec.fallback_chain) or rec.status != "running":
                 return outcome
             rec.model_index += 1
             rec.reports.append({"at": self.clock(), "message": f"[fallback] {model_id} failed ({outcome['error']}); retrying on {rec.fallback_chain[rec.model_index]}", "system": True})
-            await fx.retarget_turn(rec.child_chat_id, am, rec.fallback_chain[rec.model_index])
+            await session.retarget(rec.fallback_chain[rec.model_index])
 
     async def _assistant_texts(self, rec: RunRecord, fx) -> list[str]:
         """Visible assistant texts of a child, OLDEST first (see extract_run_result).
@@ -2103,9 +2149,10 @@ class Runtime:
                     return f"{rec.run_id} finished ({rec.status}) before the interrupt landed."
                 rec.cause = None
                 rec.nudges = rec.continuations = 0
-                um, am, messages = await fx.append_turn(rec.child_chat_id, f"Interrupted by the agent that delegated to you. New instructions:\n{text}",
-                                                        rec.fallback_chain[rec.model_index])
-                self.tasks[rec.run_id] = await fx.start_task(rec.child_chat_id, self._drive(rec, agent, fx, um, am, messages))
+                session = ChildSession(rec, fx)
+                messages = await session.append(f"Interrupted by the agent that delegated to you. New instructions:\n{text}",
+                                                rec.fallback_chain[rec.model_index])
+                self.tasks[rec.run_id] = await fx.start_task(rec.child_chat_id, self._drive(rec, agent, fx, session, messages))
             finally:
                 self.launching.discard(rec.run_id)
             await self.registry.register(rec, fx)

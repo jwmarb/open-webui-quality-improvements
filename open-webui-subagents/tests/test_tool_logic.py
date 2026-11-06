@@ -334,6 +334,15 @@ check("done-when 2: _ADOPTED_STATE removed", tool_src.count("_ADOPTED_STATE") ==
       f"{tool_src.count('_ADOPTED_STATE')} occurrence(s)")
 check("done-when 2: no hasattr-guarded adoption site", tool_src.count("hasattr(old") == 0,
       f"{tool_src.count('hasattr(old')} site(s) — a 17th table would still be silently skipped")
+
+# Clause 4 (wave 2): the turn ids (um/am) are held by ChildSession, not threaded
+# through Runtime. The walk counts every ast.arg and ast.Name spelled um/am inside
+# the Runtime ClassDef, so a reintroduction shows in the count, not just pass/fail.
+um_am_sites = ([n.lineno for n in ast.walk(rt_cls)
+                if isinstance(n, (ast.arg, ast.Name))
+                and ((n.arg if isinstance(n, ast.arg) else n.id) in ("um", "am"))] if rt_cls else [])
+check("wave-2 done-when: Runtime threads no message ids",
+      not um_am_sites, f"{len(um_am_sites)} site(s): " + ", ".join(f":{ln}" for ln in um_am_sites[:10]))
 print()
 print(f"{len(PASSED)}/{len(PASSED) + len(FAILED)} checks passed")
 sys.exit(1 if FAILED else 0)

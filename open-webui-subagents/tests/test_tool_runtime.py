@@ -370,6 +370,43 @@ async def scenario_child_session_ids_follow_the_turn():
           (rec.status, rec.result))
 
 
+async def scenario_child_session_holds_the_ids():
+    """ChildSession owns the turn ids: open() seeds them from the created child
+    chat, append() moves them with the history, and run() threads its own pair
+    into the model call — so Runtime no longer threads um/am.
+    (Guarded: T.ChildSession does not exist until step 2 lands.)"""
+    if not hasattr(T, "ChildSession"):
+        check("child session: T.ChildSession exists", False, "no ChildSession class in tool.py")
+        return
+    rt, fx = fresh(answer("<result>ok</result>"))
+    rec = T.RunRecord(run_id="sub-1234", agent="researcher", model_id="subagent-researcher", task="t",
+                      owner_user_id="u1", parent_chat_id="parent", parent_message_id="a0",
+                      child_chat_id="child-cs", lineage=[], fallback_chain=["subagent-researcher"])
+    s = T.ChildSession(rec, fx)
+    check("child session: a fresh session holds no ids", s.user_message_id is None and s.assistant_id is None)
+    msgs = await s.open("do the thing", "subagent-researcher")
+    check("child session: open() seeds the ids from the created child chat",
+          s.assistant_id == fx.chats["child-cs"].chat["history"]["currentId"]
+          and s.user_message_id in fx.chats["child-cs"].chat["history"]["messages"]
+          and msgs == [{"role": "user", "content": "do the thing"}],
+          (s.user_message_id, s.assistant_id, msgs))
+    old_um, old_am = s.user_message_id, s.assistant_id
+    msgs = await s.append("next", "subagent-researcher")
+    check("child session: append() moves the ids with the history",
+          s.user_message_id != old_um and s.assistant_id != old_am
+          and s.assistant_id == fx.chats["child-cs"].chat["history"]["currentId"]
+          and fx.chats["child-cs"].chat["history"]["messages"][s.user_message_id]["parentId"] == old_am,
+          (old_um, old_am, s.user_message_id, s.assistant_id))
+    check("child session: append() returns the branch ending in the new user message",
+          len(msgs) == 3 and msgs[-1]["role"] == "user" and msgs[-1]["id"] == s.user_message_id, msgs)
+    agent = T.find_agent(await fx.load_agents(), "subagent-researcher")
+    outcome = await s.run("subagent-researcher", msgs, ["subagents"], agent, rt.limits, "")
+    check("child session: run() threads its own pair into the model call",
+          fx.calls[-1]["um"] == s.user_message_id and fx.calls[-1]["am"] == s.assistant_id
+          and outcome.get("text") == "<result>ok</result>",
+          (fx.calls[-1].get("um"), fx.calls[-1].get("am"), outcome))
+
+
 async def scenario_all_fail():
     rt, fx = fresh(lambda r, m, msgs: {"error": "boom"}, models=[agent_model("researcher"), agent_model("healthcheck")])
     rec, _ = await spawn(rt, fx)
@@ -1275,6 +1312,60 @@ async def scenario_post_parent_briefing_rules():
           len(fx.host.sio_emits) == e + 1
           and fx.host.sio_emits[-1]["data"]["chat_id"] == "parent"
           and fx.host.sio_emits[-1]["data"]["data"]["type"] == "chat:reload", fx.host.sio_emits)
+
+
+async def scenario_child_session_terminal_rule():
+    """The terminal-candidate rule at the ChildSession interface, over the real
+    OpenWebUIEffects and the host: run() attaches the inherited terminal when it
+    is usable, falls back to the configured default when the inherited one is
+    disabled, and attaches nothing when both are stale.
+    (Guarded: T.ChildSession does not exist until step 2 lands.)"""
+    if not hasattr(T, "ChildSession"):
+        check("terminal rule: T.ChildSession exists", False, "no ChildSession class in tool.py")
+        return
+    calls = []
+
+    async def handler(req, form, user=None):
+        calls.append(form)
+
+    host = Host()
+    install(host)
+    host.add_user("u1")
+    host.request.app.state.CHAT_COMPLETION_HANDLER = handler
+    host.add_chat("c", "u1", chat={"history": {"currentId": "am", "messages": {
+        "am": {"id": "am", "parentId": None, "childrenIds": [], "role": "assistant",
+               "content": "", "done": True, "error": None}}}})
+
+    def usable(cid, **overrides):
+        d = {"id": cid, "enabled": True, "_accessible": True, "_ctx": True}
+        d.update(overrides)
+        return d
+
+    fx = T.OpenWebUIEffects(host.request)
+    agent = T.parse_agent_definition(agent_model("researcher"))
+    limits = T.Limits()
+
+    async def run(terminal_id, default_terminal=""):
+        calls.clear()
+        limits.default_terminal = default_terminal
+        rec = T.RunRecord(run_id="sub-0123", agent="researcher", model_id="subagent-researcher", task="t",
+                          owner_user_id="u1", parent_chat_id="p", parent_message_id="m",
+                          child_chat_id="c", lineage=[], terminal_id=terminal_id)
+        s = T.ChildSession(rec, fx)
+        await s.run("subagent-researcher", [{"role": "user", "content": "hi"}],
+                    ["subagents"], agent, limits, "")
+        return calls[0]
+
+    host.config["terminal_server.connections"] = [usable("terminal-parent"), usable("terminal-default")]
+    check("terminal rule: inherited terminal wins over the default",
+          (await run("terminal-parent", "terminal-default")).get("terminal_id") == "terminal-parent")
+    check("terminal rule: no sources -> no terminal_id key", "terminal_id" not in await run(None))
+    host.config["terminal_server.connections"] = [usable("terminal-default")]
+    check("terminal rule: stale inherited id falls back to the usable default",
+          (await run("terminal-parent", "terminal-default")).get("terminal_id") == "terminal-default")
+    check("terminal rule: stale inherited id with no default is omitted", "terminal_id" not in await run("terminal-parent"))
+    host.config["terminal_server.connections"] = [usable("terminal-parent", enabled=False)]
+    check("terminal rule: a disabled inherited connection is omitted", "terminal_id" not in await run("terminal-parent"))
 
 
 @contextlib.contextmanager
@@ -2476,9 +2567,11 @@ async def scenario_reload_does_not_keep_the_old_registry_class():
 async def main():
     for s in [scenario_basic, scenario_fanout, scenario_nudge_and_continue, scenario_nudge_ignored_salvage, scenario_fallback,
               scenario_child_session_ids_follow_the_turn,
+              scenario_child_session_holds_the_ids,
               scenario_terminal_inheritance, scenario_terminal_default_threaded, scenario_terminal_healthcheck_inherits,
               scenario_open_webui_effects_terminal_form,
               scenario_post_parent_briefing_rules,
+              scenario_child_session_terminal_rule,
               scenario_all_fail, scenario_message_inbox, scenario_cancel, scenario_user_stop, scenario_interrupt,
               scenario_health_check, scenario_health_check_deferral, scenario_health_check_missing, scenario_refusals, scenario_nesting, scenario_delegate_then_wait,
               scenario_orphan_after_restart, scenario_startup_sweep, scenario_ownership_and_tools_surface, scenario_report_midrun, scenario_stall,
