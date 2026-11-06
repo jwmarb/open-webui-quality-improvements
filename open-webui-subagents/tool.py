@@ -1032,10 +1032,25 @@ def compose_briefing(notices: list[Notice], runs: dict[str, RunRecord], max_outp
     return render_briefing(blocks, still), mentioned, held
 class Delivery:
     """Owns the six briefing/wake tables — the coalescing ledger, the flush
-    tasks, and the wake bookkeeping. The Runtime no longer carries them; it
-    exposes them as read views (see the read-only views section). A reload
-    rebuilds the Delivery as this generation's class with the old tables
-    carried in (see _runtime)."""
+    tasks, and the wake bookkeeping — and the behaviour on top of them: the
+    enqueue/flush pipeline and the wake. The Runtime exposes the tables as
+    read views and touches none of them (see the read-only views section);
+    a reload rebuilds the Delivery as this generation's class with the old
+    tables carried in (see _runtime).
+
+    Wake the parent once the briefing is durable. A failed wake retries the *wake* only — never a
+    re-post (that duplicated briefings every tick) — and gives up after MAX_WAKE_ATTEMPTS; the pending
+    message stays in the chat and Open WebUI drains it after the user's next turn.
+
+    Exactly ONE wake task per parent chat. fx.wake_parent() contains Open WebUI's
+    unbounded idle poll (utils/subagents.py:83 `while await has_active_tasks(...):
+    await asyncio.sleep(0.25)`) followed by a whole parent turn, so neither the flush
+    lock nor the tick may block on it — and the `wait_for(shield(...))` this replaces
+    abandoned one such poller per briefing, forever. A briefing that lands while a
+    wake is still in flight sets wake_again and is followed by one more round (bounded
+    by WAKE_ROUNDS); the message itself is already durable, and the host re-checks for
+    pending messages under its own lock, so a skipped round only delays it.
+    """
 
     def __init__(self, rt: "Runtime") -> None:
         self._rt = rt
@@ -1055,6 +1070,159 @@ class Delivery:
         self.wake_again = wake_again
         self.wake_failures = wake_failures
         self.pending_wakes = pending_wakes
+
+    # --- notices and wake --------------------------------------------------
+
+    def enqueue(self, rec: RunRecord, kind: str, report_index: int = -1) -> None:
+        if kind == "done" and rec.health_check_of:
+            # A finished health check releases its target — but only a *finished* target. A stalled target
+            # still running is just mentioned; its own completion briefs it later.
+            target = self._rt.runs.get(rec.health_check_of)
+            if target is not None and target.status in TERMINAL:
+                self.ledger.enqueue(target.parent_chat_id, Notice(target.run_id, "done"), self._rt.clock())
+        self.ledger.enqueue(rec.parent_chat_id, Notice(rec.run_id, kind, report_index), self._rt.clock())
+        self._arm_flush(rec.parent_chat_id)
+
+    def _arm_flush(self, parent_chat_id: str) -> None:
+        task = self.flush_tasks.get(parent_chat_id)
+        if task is not None and not task.done():
+            return  # the running flusher re-reads the sliding deadline
+        self.flush_tasks[parent_chat_id] = asyncio.ensure_future(self._flush_when_due(parent_chat_id))
+
+    async def _flush_when_due(self, parent_chat_id: str) -> None:
+        while True:
+            deadline = self.ledger.deadline.get(parent_chat_id)
+            if deadline is None:
+                return
+            wait = deadline - self._rt.clock()
+            if wait > 0:
+                await asyncio.sleep(wait)
+                continue
+            await self.flush(parent_chat_id)
+            return
+
+    async def flush(self, parent_chat_id: str) -> Optional[str]:
+        async with self._rt.lock(f"flush:{parent_chat_id}"):
+            notices = self.ledger.take(parent_chat_id)
+            if not notices:
+                return None
+            briefing, mentioned, held = compose_briefing(notices, self._rt.runs, self._rt.limits.max_output, self._rt.clock())
+            for n in held:
+                # Not briefed: keep it pending without a deadline; the health check's completion re-arms it.
+                self.ledger.pending.setdefault(parent_chat_id, []).append(n)
+            if not briefing:
+                return None
+            terminal = [m for m in mentioned if m in self._rt.runs and self._rt.runs[m].status in TERMINAL]
+            rec = next(self._rt.runs[m] for m in mentioned if m in self._rt.runs)
+            fx = self._rt.effects.get(rec.run_id) or next(iter(self._rt.effects.values()), None)
+            if fx is None:
+                return briefing
+            child_ids = [self._rt.runs[m].child_chat_id for m in mentioned if m in self._rt.runs]
+            # Is the recipient itself a subagent session? Then its turn loop owns it: deliver the briefing as
+            # its next turn. Synchronously, before any await, so a waiter woken by its timeout can never see
+            # "no pending notices, no inbox" in between (that lost a nested review once).
+            waiter = next((r for r in self._rt.runs.values() if r.child_chat_id == parent_chat_id), None)
+            if waiter is not None and waiter.status == "running":
+                waiter.inbox.append(briefing)
+                self.ledger.mark_briefed(terminal)
+                ev = self._rt.wakeups.get(waiter.run_id)
+                if ev is not None:
+                    ev.set()
+                for m in terminal:
+                    await self._rt.registry.register(self._rt.runs[m], fx)
+                await self._rt.registry.register(waiter, fx)
+                return briefing
+            try:
+                await fx.post_parent_briefing(rec.owner_user_id, parent_chat_id, briefing, mentioned, child_ids,
+                                              (self._rt.snapshots.get(parent_chat_id) or {}).get("model_id") or "")
+            except Exception:
+                # The durable write failed: nothing reached the parent. Re-queue everything for the next tick.
+                log.exception("subagents: posting a briefing to chat %s failed; will retry", parent_chat_id)
+                for n in notices:
+                    if n not in held:
+                        self.ledger.pending.setdefault(parent_chat_id, []).append(n)
+                self.ledger.deadline[parent_chat_id] = self._rt.clock() + self._rt.limits.liveness_seconds
+                self._rt.ensure_liveness()
+                return None
+            self.ledger.mark_briefed(terminal)
+            for m in terminal:
+                await self._rt.registry.register(self._rt.runs[m], fx)
+            if waiter is not None:
+                return briefing  # a finished subagent session: the record is in its chat; nobody to wake
+            await self.wake(rec.owner_user_id, parent_chat_id, fx)
+            return briefing
+
+    async def wake(self, owner: str, parent_chat_id: str, fx) -> None:
+        if parent_chat_id in self.wake_tasks:
+            self.wake_again.add(parent_chat_id)
+            return
+        task = self._start_wake(owner, parent_chat_id, fx, round_=1)
+        try:
+            # Hand off, don't join: asyncio.wait() — unlike wait_for() — never cancels, so a
+            # busy parent leaves one running wake registered for this chat and no more.
+            await asyncio.wait({task}, timeout=WAKE_HANDOFF_SECONDS)
+        except Exception:
+            log.exception("subagents: wake handoff for chat %s failed", parent_chat_id)
+
+    def _start_wake(self, owner: str, parent_chat_id: str, fx, round_: int) -> asyncio.Task:
+        """Register the single in-flight wake for this parent before anything can await."""
+        snapshot = self._rt.snapshots.get(parent_chat_id) or {"model_id": ""}
+        task = asyncio.ensure_future(fx.wake_parent(owner, parent_chat_id, snapshot))
+        self.wake_tasks[parent_chat_id] = task
+        task.add_done_callback(
+            lambda done, parent=parent_chat_id: self._wake_finished(owner, parent, fx, done, round_))
+        return task
+
+    def _wake_finished(self, owner: str, parent_chat_id: str, fx, task: asyncio.Task, round_: int) -> None:
+        """Runs for every wake task: drop the handle, consume the exception, retry or follow up."""
+        if self.wake_tasks.get(parent_chat_id) is task:
+            self.wake_tasks.pop(parent_chat_id, None)
+        error: Optional[BaseException] = asyncio.CancelledError() if task.cancelled() else task.exception()
+        again = parent_chat_id in self.wake_again
+        self.wake_again.discard(parent_chat_id)
+        if error is None:
+            self.wake_failures.pop(parent_chat_id, None)
+        else:
+            n = self.wake_failures.get(parent_chat_id, 0) + 1
+            self.wake_failures[parent_chat_id] = n
+            log.warning("subagents: waking chat %s failed (attempt %d/%d)", parent_chat_id, n,
+                        MAX_WAKE_ATTEMPTS, exc_info=error)
+            if n >= MAX_WAKE_ATTEMPTS:
+                self.pending_wakes.pop(parent_chat_id, None)
+                self.wake_failures.pop(parent_chat_id, None)  # the next briefing gets its own attempts
+                return
+            self._rt.ensure_liveness()
+            # The retry is driven by the tick, so the briefing is never re-posted here.
+            self.pending_wakes[parent_chat_id] = (owner, self._rt.clock() + self._rt.limits.liveness_seconds, fx)
+            return
+        if again and round_ < WAKE_ROUNDS:
+            self._start_wake(owner, parent_chat_id, fx, round_ + 1)
+
+    # --- verbs over the tables (the Runtime no longer touches them) ---------
+
+    def awaiting(self, chat_id: str) -> bool:
+        """A briefing for this chat is still being coalesced."""
+        return bool(self.ledger.pending.get(chat_id))
+
+    def idle(self) -> bool:
+        """No coalesced briefing and no pending wake: the liveness loop can stop."""
+        return not self.ledger.pending and not self.pending_wakes
+
+    def mark_briefed(self, run_ids) -> None:
+        self.ledger.mark_briefed(run_ids)
+
+    async def tick(self, now: float) -> None:
+        for parent in self.ledger.due(now):
+            await self.flush(parent)
+        for parent, (owner, at, wfx) in list(self.pending_wakes.items()):
+            if at <= now:
+                self.pending_wakes.pop(parent, None)
+                await self.wake(owner, parent, wfx)
+
+    def settled(self, run_id: str) -> bool:
+        """Briefed as done, and nothing of its pending remains: prunable."""
+        return (run_id in self.ledger.briefed_done
+                and not any(n.run_id == run_id for q in self.ledger.pending.values() for n in q))
 
 
 # ---------------------------------------------------------------------------
@@ -1928,7 +2096,7 @@ class Runtime:
             if rec.status == "running" and rec.cause != "interrupted":
                 # stop_item_tasks without our cancel(): e.g. the user pressed stop in the child chat.
                 await self.registry.transition(rec.run_id, "cancelled", cause="stopped", fx=fx, log_label="the cancellation")
-                self._enqueue(rec, "done")
+                self.delivery.enqueue(rec, "done")
             raise
         except Exception as exc:
             if rec.status == "running":
@@ -1937,7 +2105,7 @@ class Runtime:
 
     def awaiting_children(self, rec: RunRecord) -> bool:
         """Sub-runs this run delegated that are still running, or whose briefing is still being coalesced."""
-        return bool(self.ledger.pending.get(rec.child_chat_id)) or any(
+        return self.delivery.awaiting(rec.child_chat_id) or any(
             r.status == "running" and r.parent_chat_id == rec.child_chat_id for r in self.runs.values())
 
     async def _wait_for_children(self, rec: RunRecord, fx) -> bool:
@@ -1978,7 +2146,7 @@ class Runtime:
             except Exception:
                 log.exception("subagents: health check for %s could not start", rec.run_id)
         # Always enqueue: the ledger holds it while a health check runs, and releases it after.
-        self._enqueue(rec, "done")
+        self.delivery.enqueue(rec, "done")
 
     async def _agent_prompt(self, rec: RunRecord, fx) -> str:
         try:
@@ -2020,153 +2188,13 @@ class Runtime:
         finally:
             self.hc_in_flight.discard(target.run_id)
 
-    # --- notices and wake --------------------------------------------------
-
-    def _enqueue(self, rec: RunRecord, kind: str, report_index: int = -1) -> None:
-        if kind == "done" and rec.health_check_of:
-            # A finished health check releases its target — but only a *finished* target. A stalled target
-            # still running is just mentioned; its own completion briefs it later.
-            target = self.runs.get(rec.health_check_of)
-            if target is not None and target.status in TERMINAL:
-                self.ledger.enqueue(target.parent_chat_id, Notice(target.run_id, "done"), self.clock())
-        self.ledger.enqueue(rec.parent_chat_id, Notice(rec.run_id, kind, report_index), self.clock())
-        self._arm_flush(rec.parent_chat_id)
-
-    def _arm_flush(self, parent_chat_id: str) -> None:
-        task = self.flush_tasks.get(parent_chat_id)
-        if task is not None and not task.done():
-            return  # the running flusher re-reads the sliding deadline
-        self.flush_tasks[parent_chat_id] = asyncio.ensure_future(self._flush_when_due(parent_chat_id))
-
-    async def _flush_when_due(self, parent_chat_id: str) -> None:
-        while True:
-            deadline = self.ledger.deadline.get(parent_chat_id)
-            if deadline is None:
-                return
-            wait = deadline - self.clock()
-            if wait > 0:
-                await asyncio.sleep(wait)
-                continue
-            await self.flush(parent_chat_id)
-            return
-
-    async def flush(self, parent_chat_id: str) -> Optional[str]:
-        async with self.lock(f"flush:{parent_chat_id}"):
-            notices = self.ledger.take(parent_chat_id)
-            if not notices:
-                return None
-            briefing, mentioned, held = compose_briefing(notices, self.runs, self.limits.max_output, self.clock())
-            for n in held:
-                # Not briefed: keep it pending without a deadline; the health check's completion re-arms it.
-                self.ledger.pending.setdefault(parent_chat_id, []).append(n)
-            if not briefing:
-                return None
-            terminal = [m for m in mentioned if m in self.runs and self.runs[m].status in TERMINAL]
-            rec = next(self.runs[m] for m in mentioned if m in self.runs)
-            fx = self.effects.get(rec.run_id) or next(iter(self.effects.values()), None)
-            if fx is None:
-                return briefing
-            child_ids = [self.runs[m].child_chat_id for m in mentioned if m in self.runs]
-            # Is the recipient itself a subagent session? Then its turn loop owns it: deliver the briefing as
-            # its next turn. Synchronously, before any await, so a waiter woken by its timeout can never see
-            # "no pending notices, no inbox" in between (that lost a nested review once).
-            waiter = next((r for r in self.runs.values() if r.child_chat_id == parent_chat_id), None)
-            if waiter is not None and waiter.status == "running":
-                waiter.inbox.append(briefing)
-                self.ledger.mark_briefed(terminal)
-                ev = self.wakeups.get(waiter.run_id)
-                if ev is not None:
-                    ev.set()
-                for m in terminal:
-                    await self.registry.register(self.runs[m], fx)
-                await self.registry.register(waiter, fx)
-                return briefing
-            try:
-                await fx.post_parent_briefing(rec.owner_user_id, parent_chat_id, briefing, mentioned, child_ids,
-                                              (self.snapshots.get(parent_chat_id) or {}).get("model_id") or "")
-            except Exception:
-                # The durable write failed: nothing reached the parent. Re-queue everything for the next tick.
-                log.exception("subagents: posting a briefing to chat %s failed; will retry", parent_chat_id)
-                for n in notices:
-                    if n not in held:
-                        self.ledger.pending.setdefault(parent_chat_id, []).append(n)
-                self.ledger.deadline[parent_chat_id] = self.clock() + self.limits.liveness_seconds
-                self.ensure_liveness()
-                return None
-            self.ledger.mark_briefed(terminal)
-            for m in terminal:
-                await self.registry.register(self.runs[m], fx)
-            if waiter is not None:
-                return briefing  # a finished subagent session: the record is in its chat; nobody to wake
-            await self._wake(rec.owner_user_id, parent_chat_id, fx)
-            return briefing
-
-    async def _wake(self, owner: str, parent_chat_id: str, fx) -> None:
-        """Wake the parent once the briefing is durable. A failed wake retries the *wake* only — never a
-        re-post (that duplicated briefings every tick) — and gives up after MAX_WAKE_ATTEMPTS; the pending
-        message stays in the chat and Open WebUI drains it after the user's next turn.
-
-        Exactly ONE wake task per parent chat. fx.wake_parent() contains Open WebUI's
-        unbounded idle poll (utils/subagents.py:83 `while await has_active_tasks(...):
-        await asyncio.sleep(0.25)`) followed by a whole parent turn, so neither the flush
-        lock nor the tick may block on it — and the `wait_for(shield(...))` this replaces
-        abandoned one such poller per briefing, forever. A briefing that lands while a
-        wake is still in flight sets wake_again and is followed by one more round (bounded
-        by WAKE_ROUNDS); the message itself is already durable, and the host re-checks for
-        pending messages under its own lock, so a skipped round only delays it.
-        """
-        if parent_chat_id in self.wake_tasks:
-            self.wake_again.add(parent_chat_id)
-            return
-        task = self._start_wake(owner, parent_chat_id, fx, round_=1)
-        try:
-            # Hand off, don't join: asyncio.wait() — unlike wait_for() — never cancels, so a
-            # busy parent leaves one running wake registered for this chat and no more.
-            await asyncio.wait({task}, timeout=WAKE_HANDOFF_SECONDS)
-        except Exception:
-            log.exception("subagents: wake handoff for chat %s failed", parent_chat_id)
-
-    def _start_wake(self, owner: str, parent_chat_id: str, fx, round_: int) -> asyncio.Task:
-        """Register the single in-flight wake for this parent before anything can await."""
-        snapshot = self.snapshots.get(parent_chat_id) or {"model_id": ""}
-        task = asyncio.ensure_future(fx.wake_parent(owner, parent_chat_id, snapshot))
-        self.wake_tasks[parent_chat_id] = task
-        task.add_done_callback(
-            lambda done, parent=parent_chat_id: self._wake_finished(owner, parent, fx, done, round_))
-        return task
-
-    def _wake_finished(self, owner: str, parent_chat_id: str, fx, task: asyncio.Task, round_: int) -> None:
-        """Runs for every wake task: drop the handle, consume the exception, retry or follow up."""
-        if self.wake_tasks.get(parent_chat_id) is task:
-            self.wake_tasks.pop(parent_chat_id, None)
-        error: Optional[BaseException] = asyncio.CancelledError() if task.cancelled() else task.exception()
-        again = parent_chat_id in self.wake_again
-        self.wake_again.discard(parent_chat_id)
-        if error is None:
-            self.wake_failures.pop(parent_chat_id, None)
-        else:
-            n = self.wake_failures.get(parent_chat_id, 0) + 1
-            self.wake_failures[parent_chat_id] = n
-            log.warning("subagents: waking chat %s failed (attempt %d/%d)", parent_chat_id, n,
-                        MAX_WAKE_ATTEMPTS, exc_info=error)
-            if n >= MAX_WAKE_ATTEMPTS:
-                self.pending_wakes.pop(parent_chat_id, None)
-                self.wake_failures.pop(parent_chat_id, None)  # the next briefing gets its own attempts
-                return
-            self.ensure_liveness()
-            # The retry is driven by the tick, so the briefing is never re-posted here.
-            self.pending_wakes[parent_chat_id] = (owner, self.clock() + self.limits.liveness_seconds, fx)
-            return
-        if again and round_ < WAKE_ROUNDS:
-            self._start_wake(owner, parent_chat_id, fx, round_ + 1)
-
     # --- control actions ---------------------------------------------------
 
     async def report(self, rec: RunRecord, fx, message: str) -> None:
         rec.reports.append({"at": self.clock(), "message": message})
         rec.last_activity_at = self.clock()
         await self.registry.register(rec, fx)
-        self._enqueue(rec, "report", len(rec.reports) - 1)
+        self.delivery.enqueue(rec, "report", len(rec.reports) - 1)
 
     async def message(self, rec: RunRecord, fx, text: str) -> str:
         async with self.lock(f"run:{rec.run_id}"):
@@ -2189,9 +2217,9 @@ class Runtime:
             if task is not None and not task.done():
                 task.cancel()
             if rec.health_check_of:
-                self._enqueue(rec, "done")  # releases its target
+                self.delivery.enqueue(rec, "done")  # releases its target
             else:
-                self.ledger.mark_briefed([rec.run_id])  # the caller cancelled it: nothing to tell; prunable
+                self.delivery.mark_briefed([rec.run_id])  # the caller cancelled it: nothing to tell; prunable
             return f"Cancelled {rec.run_id}. Its session keeps what it produced: {session_link(rec)}"
 
     async def interrupt(self, rec: RunRecord, fx, text: str) -> str:
@@ -2249,7 +2277,7 @@ class Runtime:
         while True:
             await asyncio.sleep(self.limits.liveness_seconds)
             await self.tick()
-            if not any(r.status == "running" for r in self.runs.values()) and not self.ledger.pending and not self.pending_wakes:
+            if not any(r.status == "running" for r in self.runs.values()) and self.delivery.idle():
                 return  # restarted lazily by the next spawn/query
 
     async def tick(self) -> None:
@@ -2281,12 +2309,7 @@ class Runtime:
                         and idle >= self.limits.stall_seconds and not await fx.is_active(rec.child_chat_id)):
                     rec.stall_checked = True
                     await self.request_health_check(rec, fx, f"no activity for {fmt_duration(idle)}")
-            for parent in self.ledger.due(self.clock()):
-                await self.flush(parent)
-            for parent, (owner, at, wfx) in list(self.pending_wakes.items()):
-                if at <= self.clock():
-                    self.pending_wakes.pop(parent, None)
-                    await self._wake(owner, parent, wfx)
+            await self.delivery.tick(now)
             self.prune()
         finally:
             self.ticking = False
@@ -2294,8 +2317,7 @@ class Runtime:
     def prune(self) -> None:
         """Drop process-local state for runs that are finished and briefed (the record stays on disk)."""
         for run_id, rec in list(self.runs.items()):
-            if rec.status in TERMINAL and run_id in self.ledger.briefed_done and \
-                    not any(n.run_id == run_id for q in self.ledger.pending.values() for n in q) and \
+            if rec.status in TERMINAL and self.delivery.settled(run_id) and \
                     not any(r.status == "running" and r.health_check_of == run_id for r in self.runs.values()):
                 self.registry.forget(run_id)
                 self.wakeups.pop(run_id, None)

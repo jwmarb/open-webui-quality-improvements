@@ -338,6 +338,7 @@ check("done-when 2: no hasattr-guarded adoption site", tool_src.count("hasattr(o
 # Clause 4 (wave 2): the turn ids (um/am) are held by ChildSession, not threaded
 # through Runtime. The walk counts every ast.arg and ast.Name spelled um/am inside
 # the Runtime ClassDef, so a reintroduction shows in the count, not just pass/fail.
+# DISCLOSED BLIND SPOT: a rename of the ids (um -> other name) satisfies this gate — it is spelling-level.
 um_am_sites = ([n.lineno for n in ast.walk(rt_cls)
                 if isinstance(n, (ast.arg, ast.Name))
                 and ((n.arg if isinstance(n, ast.arg) else n.id) in ("um", "am"))] if rt_cls else [])
@@ -348,11 +349,24 @@ check("wave-2 done-when: Runtime threads no message ids",
 # begin_launch / end_launch / is_launching / forget are the verbs. A self.launching
 # read or write inside Runtime is a violation; the read-only property body
 # (self.registry.launching) is excluded: its .value is an Attribute, not self.
+# DISCLOSED BLIND SPOT: self.launching -> self.registry.launching.<verb> satisfies this gate — only hand-edits of self.launching are caught.
 launch_sites = [n.lineno for n in ast.walk(rt_cls)
                 if isinstance(n, ast.Attribute) and n.attr == "launching"
                 and isinstance(n.value, ast.Name) and n.value.id == "self"]
 check("wave-2 done-when: Runtime hand-edits no launching",
       not launch_sites, f"{len(launch_sites)} site(s): " + ", ".join(f":{ln}" for ln in launch_sites[:10]))
+
+# Clause 6 (wave 2): the six briefing/wake tables are Delivery's, not Runtime's.
+# A self.<table> read or write inside Runtime is a violation; the read-only
+# property bodies (self.delivery.<table>) are excluded: their .value is an
+# Attribute, not self. DISCLOSED BLIND SPOT: carrying a table on Runtime under
+# an alias (self._ledger) satisfies this gate — it is spelling-level.
+delivery_table_sites = [n.lineno for n in ast.walk(rt_cls)
+                        if isinstance(n, ast.Attribute) and n.attr in
+                        ("ledger", "flush_tasks", "wake_tasks", "wake_again", "wake_failures", "pending_wakes")
+                        and isinstance(n.value, ast.Name) and n.value.id == "self"]
+check("wave-2 done-when: Runtime touches no delivery table",
+      not delivery_table_sites, f"{len(delivery_table_sites)} site(s): " + ", ".join(f":{ln}" for ln in delivery_table_sites[:10]))
 print()
 print(f"{len(PASSED)}/{len(PASSED) + len(FAILED)} checks passed")
 sys.exit(1 if FAILED else 0)

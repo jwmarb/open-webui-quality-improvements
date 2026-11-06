@@ -835,7 +835,7 @@ async def scenario_stall():
         await asyncio.sleep(0.02)
         now[0] += 1
         for p in rt.ledger.due(now[0]):
-            await rt.flush(p)
+            await rt.delivery.flush(p)
     check("stall: the diagnosis is briefed while the target keeps running",
           any(hc.run_id in b["run_ids"] for b in fx.briefings) and rec.status == "running", fx.briefings)
     gate.set()
@@ -843,7 +843,7 @@ async def scenario_stall():
         await asyncio.sleep(0.02)
         now[0] += 1
         for p in rt.ledger.due(now[0]):
-            await rt.flush(p)
+            await rt.delivery.flush(p)
     check("stall: run still completes normally", rec.status == "done")
     check("stall: and its real answer is briefed afterwards (not swallowed by the diagnosis)",
           any(rec.run_id in b["run_ids"] and "late" in b["content"] for b in fx.briefings), [b["content"][-200:] for b in fx.briefings])
@@ -1011,7 +1011,7 @@ async def scenario_hung_health_check():
         await asyncio.sleep(0.02)
         now[0] += 1
         for p in rt.ledger.due(now[0]):
-            await rt.flush(p)
+            await rt.delivery.flush(p)
     check("hung check: cancelled after the bound, releasing the target", hc.status == "cancelled" and
           any(rec.run_id in b["run_ids"] for b in fx.briefings), (hc.status, fx.briefings))
 
@@ -2109,12 +2109,12 @@ async def scenario_wake_single_flight():
     fx.wake_parent = slow_wake
     rec, _ = await spawn(rt, fx)
     await in_flight.wait()
-    second = asyncio.ensure_future(rt._wake("u1", "parent", fx))   # a second briefing for the same parent
+    second = asyncio.ensure_future(rt.delivery.wake("u1", "parent", fx))   # a second briefing for the same parent
     await asyncio.sleep(0.05)
     check("wake: a wake already in flight is not started twice, only flagged",
           "parent" in rt.wake_again and second.done(), (rt.wake_again, second.done()))
-    await rt._wake("u1", "parent", fx)
-    await rt._wake("u1", "parent", fx)
+    await rt.delivery.wake("u1", "parent", fx)
+    await rt.delivery.wake("u1", "parent", fx)
     await asyncio.sleep(0.05)
     check("wake: repeated wakes for one parent keep exactly ONE task",
           list(rt.wake_tasks) == ["parent"], list(rt.wake_tasks))
