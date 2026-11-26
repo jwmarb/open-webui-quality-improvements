@@ -190,15 +190,20 @@ open-webui-model-autoconfig/
 ├── LICENSE               # MIT, per repo convention
 ├── .env.example          # OPENWEBUI_URL / OPENWEBUI_TOKEN / … (shared shape)
 ├── .gitignore            # .env, __pycache__, cache/
-├── resolve.py            # model -> {name, description, avatar, reason}; fail-closed
+├── owui.py               # the Open WebUI HTTP contract: Api, credentials, image sniffing
+├── resolve.py            # model -> {name, description, avatar, reason}; pure, fail-closed
 ├── lookup.py             # live name/brand resolution -> manifest.json, cache/
+├── harvest.py            # GET-only dump of installed avatars -> providers/ + provenance
+├── build_library.py      # authoring-time: curated folder -> providers/ (may use Pillow)
 ├── apply.py              # read-modify-write one or many records + verify; backup/restore
 ├── install.py            # register Skill bundle + companion Tool; --uninstall
 ├── tool.py               # the companion Open WebUI Tool (Valve-held JWT, same matcher)
 ├── run_tests.sh          # offline pytest, conda owui python, PYTHON= override
 ├── overrides.json        # model id or glob -> exact image path   (conflict answers)
-├── brands.json           # provider segment -> brand display name (measured)
+├── brands.json           # provider segment -> brand display name + aliases (measured)
+├── provenance.json       # every library file: source, origin, sha256, bytes, superseded
 ├── manifest.json         # cached {name, description, source, checked} per model id
+├── tools/                # authoring-only helpers (fetch_icons.py) — never imported at run time
 ├── cache/                # openrouter.json etc. — gitignored, regenerable
 ├── providers/
 │   ├── google/
@@ -372,8 +377,12 @@ private-CA instances. `.env` is gitignored and the JWT is never echoed.
 - Whether a library image needs a light/dark-safe variant; the 0.12.3 picker has no
   theme-switching hook for model avatars, so single-image-for-both is the default.
 - `run_tests.sh` layout and pytest fixtures, following the sibling folders.
-- Test doubles for the HTTP layer — `open-webui-thinking-slider/tests/test_install.py`
-  already fakes the API and is the precedent to copy.
+- Test doubles for the HTTP layer — the precedent to copy is
+  `open-webui-subagents/tests/test_install.py:1-40` (an in-process fake Open WebUI that
+  answers like 0.12.3 where it matters and records every payload) and
+  `open-webui-inline-visualizer/tests/install_test.py:39` (`class FakeApi(iv.Api)`). The
+  sibling suites are not uniformly named — three use `test_*.py`, the visualizer uses
+  `*_test.py`; this folder follows `test_*.py`.
 
 ## Verification
 
