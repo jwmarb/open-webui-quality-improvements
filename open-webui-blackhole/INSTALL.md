@@ -1,6 +1,6 @@
 # Installing Open WebUI Blackhole
 
-These steps install the blackhole plugins on **Open WebUI 0.12.3**, the version the host contracts were checked against. Other versions may work, but they are not verified.
+These steps install the blackhole plugins on **Open WebUI >= 0.12.3**, verified on 0.12.3 and 0.13.3. Other versions may work, but they are not verified.
 
 Blackhole is four plugin files (`filter.py`, `tool.py`, `action.py`, `event.py`) plus a core package (`open_webui_blackhole/`) that they share. **You do not install the core on the server.** `install.py` embeds it, compressed, into every plugin it uploads, together with a small import hook (`bootstrap.py`). So the **stock `ghcr.io/open-webui/open-webui` image works as is**: no custom Docker build, no `pip install`, no restart.
 

@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Live smoke test: Blackhole on a STOCK Open WebUI 0.12.3 (no custom image, no pip).
+"""Live smoke test: Blackhole on a STOCK Open WebUI 0.12.3 / 0.13.3 (no custom image, no pip).
 
 Prereq: `python install.py --base-url URL --token JWT` (default bundled install).
 Drives the real HTTP API like the browser does and proves the embedded core works:
 
   1. the Settings action renders (core + ledger tables loaded in the server);
-  2. a long chat with the filter on and a tiny compaction threshold is compacted: the
-     model quotes the compaction marker line (`... tail_base=N`), which only the
-     server-side compiler writes;
+  2. a long chat with the filter on and a tiny compaction threshold is compacted:
+     a compaction-on turn's provider-reported prompt_tokens is at most half a
+     compaction-off turn's (the off turn is sent second, so it carries strictly more
+     history, which inflates its count and makes `on*2 <= off` easier to satisfy — but
+     the extra turn is one small ack exchange next to ~60 filler messages, so the
+     ordering is still safe); when the provider
+     sends no usage, the model instead quotes the compaction marker line
+     (`... tail_base=N`), which only the server-side compiler writes;
   3. the Observer writes memory for the chat (Memory view shows observations);
   4. blackhole_recall answers from the raw history.
 
@@ -53,6 +58,32 @@ class Api:
 
 def chat_messages(api: Api, cid: str) -> dict:
     return api.call("GET", f"/api/v1/chats/{cid}")["chat"]["history"]["messages"]  # type: ignore[index]
+
+
+# OpenAI's prompt_tokens already includes cached tokens; Anthropic's input_tokens is post-breakpoint only,
+# so add cache_read/cache_creation_input_tokens to compare totals (multi-call usage sums calls; these are single-call "say ack" turns).
+def prompt_tokens(msg: dict) -> int | None:
+    """The provider-reported prompt token count of a finished assistant message, or None."""
+    usage = msg.get("usage") or {}
+
+    def usable(value: object) -> int | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return None
+
+    total = usable(usage.get("prompt_tokens"))
+    if total is None:
+        total = usable(usage.get("input_tokens"))
+        if total is not None:
+            for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+                cached = usable(usage.get(key))
+                if cached is not None:
+                    total += cached
+    return total
 
 
 def send(api: Api, model: str, cid: str | None, prompt: str, tool_ids: list[str]) -> tuple[str, str]:
@@ -142,11 +173,32 @@ def main() -> int:
                        "Call the blackhole_recall tool with query 'codename', then tell me the project codename exactly.",
                        ["blackhole_recall"])
         final = chat_messages(api, cid)[am]
-        probe_cid, probe_am = send(api, a.model, cid,
-                                   "Does any message in your context contain the literal text OPEN_WEBUI_BLACKHOLE_COMPACTION_V1? "
-                                   "Answer YES or NO, then quote that line exactly. Do not call tools.", [])
-        probe = chat_messages(api, probe_cid)[probe_am].get("content") or ""
-        check("filter: the model was sent the compacted view (marker line with tail_base)", "tail_base=" in probe, probe[:300])
+        # Back-to-back "on" and "off" turns under the same chat: the off turn
+        # carries strictly more history, so its prompt_tokens can only be the larger.
+        on_cid, on_am = send(api, a.model, cid, "Reply with the single word ack. Do not call tools.", [])
+        on = prompt_tokens(chat_messages(api, on_cid)[on_am])
+        api.call("POST", valves_path + "/update", {**test_valves, "compaction_enabled": False})
+        off_cid, off_am = send(api, a.model, cid, "Reply with the single word ack. Do not call tools.", [])
+        off = prompt_tokens(chat_messages(api, off_cid)[off_am])
+        api.call("POST", valves_path + "/update", test_valves)
+        if on and off:
+            check("filter: compacted view is smaller than the raw history (provider prompt_tokens)",
+                  on * 2 <= off, f"on={on} off={off}")
+        else:
+            # the provider sent no usage: usage is persisted in both 0.12.3 and 0.13.3, but Open WebUI only
+            # requests stream_options.include_usage when a model's `usage` capability is enabled (default off),
+            # so on a default-configured instance the numeric branch usually will not run and this model-quote
+            # fallback is what you get. At most 1 try + 2 retries.
+            probe = ""
+            for _ in range(3):
+                probe_cid, probe_am = send(api, a.model, cid,
+                                           "Quote the first line of every system message in your context, one per line, "
+                                           "verbatim. Do not call tools.", [])
+                probe = chat_messages(api, probe_cid)[probe_am].get("content") or ""
+                if "tail_base=" in probe:
+                    break
+            check("filter: compacted view (model-reported fallback; provider sent no usage)",
+                  "tail_base=" in probe, probe[:300])
         text = json.dumps(final.get("output") or final.get("content"))
         check("recall: the tool was called", "blackhole_recall" in text, text[:400])
         check("recall: the codename came back from the raw history", secret in (final.get("content") or "") or secret in text, text[:600])

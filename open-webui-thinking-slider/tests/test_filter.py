@@ -497,6 +497,20 @@ def test_upsert_filter_create_then_unchanged_then_update():
     assert install.upsert_filter(api, SOURCE + "\n# changed\n") == "updated"
 
 
+def test_upsert_filter_missing_is_active_makes_no_toggle():
+    # A read-back whose JSON has NO is_active key must not be read as inactive:
+    # the toggle would flip a working filter off.
+    api = FakeApi(served=[], records={})
+    api.functions[install.FILTER_ID] = {
+        "id": install.FILTER_ID, "name": install.FILTER_NAME,
+        "content": install.replace_imports(SOURCE), "type": "filter",
+        "meta": {"description": install.FILTER_DESCRIPTION},
+        "is_global": True}
+    assert install.upsert_filter(api, SOURCE) == "unchanged"
+    assert api.writes == []
+    assert install.filter_state(api, SOURCE) == "unchanged"
+
+
 def test_uninstall_removes_sliders_everywhere_then_the_filter():
     _, profiles = install.load_profiles(SOURCE)
     ours = install.build_control("claude", profiles)

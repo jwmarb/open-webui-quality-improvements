@@ -9,7 +9,7 @@
 
 ## What is Open WebUI Blackhole?
 
-A port of [pi-blackhole](https://github.com/elpapi42/pi-blackhole) to Open WebUI 0.12.3: four plugins plus a small Python package they share. When a chat grows past a token threshold, the model is sent a **compacted view**. Your system prompt comes first, then a structured summary of the older turns, then the most recent messages, unchanged. Background workers keep **observational memory** for each chat (observations, then reflections distilled from them), and the model can search the full raw history with the `blackhole_recall` tool.
+A port of [pi-blackhole](https://github.com/elpapi42/pi-blackhole) to Open WebUI, verified on 0.12.3 and 0.13.3: four plugins plus a small Python package they share. When a chat grows past a token threshold, the model is sent a **compacted view**. Your system prompt comes first, then a structured summary of the older turns, then the most recent messages, unchanged. Background workers keep **observational memory** for each chat (observations, then reflections distilled from them), and the model can search the full raw history with the `blackhole_recall` tool.
 
 ## Why use Open WebUI Blackhole? 🤔
 

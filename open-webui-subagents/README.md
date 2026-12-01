@@ -86,7 +86,7 @@ Notice that the parent never blocks: the wait is the parent's turn ending, exact
 
 ### Prerequisites 📦
 
-- [Open WebUI](https://github.com/open-webui/open-webui) **0.12.3** (the extension uses its internals; see
+- [Open WebUI](https://github.com/open-webui/open-webui) **>= 0.12.3** (verified on 0.12.3 and 0.13.3; the extension uses its internals; see
   [Known Limitations](#known-limitations-%EF%B8%8F)).
 - An admin credential (password, JWT or API key). The installer uses only Python's standard library.
 - A model with **native tool calling**.
@@ -99,7 +99,7 @@ python install.py --base-url https://chat.example.com --email admin@example.com
 ```
 
 This creates the tool `subagents`, the global filter `subagents_global`, and four agent models. It also sets
-`ENABLE_SUBAGENTS=false` so the built-in `delegate_task` disappears, leaving every other built-in setting as it was.
+`ENABLE_SUBAGENTS=false` so the built-in `delegate_task` disappears, and turns off the `tools` (`create_tool`) built-in category added in 0.13.3 for the agent models, joining the other built-in categories — leaving every other built-in setting as it was.
 Re-running is safe: each resource prints created / updated / unchanged, and changes an admin made in the UI are kept.
 Credentials can also come from a `.env` file (see `.env.example`), and `--ca-bundle` / `--insecure` work as in the
 sibling Inline Visualizer installer.
@@ -178,7 +178,7 @@ suites were mutation-tested: breaking any guarded rule fails at least one check.
 
 ## Known Limitations ⚠️
 
-- **Pinned to Open WebUI 0.12.3 internals.** It uses `CHAT_COMPLETION_HANDLER`, `process_pending_internal_messages`,
+- **Requires Open WebUI >= 0.12.3 internals** (verified on 0.12.3 and 0.13.3). It uses `CHAT_COMPLETION_HANDLER`, `process_pending_internal_messages`,
   `Chats._chat_transaction`, the task registry and the filter outlet. Re-run the compatibility notes in
   `docs/PROGRESS.md` before upgrading.
 - **Briefings land when the parent's turn ends.** Open WebUI cannot inject into a turn in progress, so this works

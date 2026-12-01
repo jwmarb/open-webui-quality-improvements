@@ -11,7 +11,9 @@ These tests pin that logic without a server.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -39,17 +41,24 @@ def check(ok: bool, name: str, detail: str = "") -> None:
 class FakeApi(iv.Api):
     """Answers per path from a table; anything else raises 404."""
 
-    def __init__(self, table: dict[str, tuple[int, object]]):
+    def __init__(self, table: dict[str | tuple[str, str], tuple[int, object]]):
         super().__init__("http://fake", token="x")
         self.table = table
         self.calls: list[str] = []
+        self.posts: list[tuple[str, str, object | None]] = []
 
-    def get(self, path):
-        self.calls.append(path)
-        status, body = self.table.get(path, (404, None))
+    def call(self, method: str, path: str, body=None):
+        if method == "GET":
+            self.calls.append(path)
+            status, body = self.table.get(path, (404, None))
+            if status >= 400:
+                raise iv.ApiError(status, "GET", path, str(body))
+            return body
+        self.posts.append((method, path, body))
+        status, result = self.table.get((method, path), (200, {}))
         if status >= 400:
-            raise iv.ApiError(status, "GET", path, str(body))
-        return body
+            raise iv.ApiError(status, method, path, str(result))
+        return result
 
 
 def expect_exit(fn, needle: str, name: str) -> None:
@@ -171,6 +180,201 @@ def main() -> int:
           "ssl: the default context still verifies")
     expect_exit(lambda: iv.build_ssl_context(ca_bundle="/nonexistent/ca.pem"),
                 "does not exist", "ssl: a missing --ca-bundle is reported, not ignored")
+
+    # 10. the 0.13.3 API shape: /update drops access_grants from the write, so
+    # sharing merges via /access/update (present on 0.12.3 too, one code path);
+    # the tool lookup is a direct id fetch because 0.13.3's tool list hides
+    # inactive tools.
+    def post_paths(api):
+        return [path for _, path, _ in api.posts]
+
+    def post_bodies(api):
+        return {path: body for _, path, body in api.posts}
+
+    # 10a. an admin-disabled tool (invisible in 0.13.3's list): update, merge the
+    # public grant, then re-enable it
+    api = FakeApi({f"/api/v1/tools/id/{iv.TOOL_ID}":
+                   (200, {"id": iv.TOOL_ID, "is_active": False, "access_grants": []})})
+    iv.install_tool(api, True)
+    check(post_paths(api) == [f"/api/v1/tools/id/{iv.TOOL_ID}/update",
+                              f"/api/v1/tools/id/{iv.TOOL_ID}/access/update",
+                              f"/api/v1/tools/id/{iv.TOOL_ID}/toggle"],
+          "tool: a disabled tool is updated, granted, and re-enabled", str(post_paths(api)))
+    check("access_grants" not in post_bodies(api)[f"/api/v1/tools/id/{iv.TOOL_ID}/update"],
+          "tool: the 0.13.3 /update body carries no access_grants")
+
+    # 10b. a 0.12.3-shape tool: no is_active key, already public -> update only
+    api = FakeApi({f"/api/v1/tools/id/{iv.TOOL_ID}":
+                   (200, {"id": iv.TOOL_ID, "access_grants": iv.PUBLIC_GRANT})})
+    iv.install_tool(api, True)
+    check(post_paths(api) == [f"/api/v1/tools/id/{iv.TOOL_ID}/update"],
+          "tool: a 0.12.3-shape tool (no is_active, already public) -> update only",
+          str(post_paths(api)))
+
+    # 10c. a fresh instance: exactly one POST to /tools/create, per-principal rows
+    api = FakeApi({})
+    iv.install_tool(api, True)
+    check(len(api.posts) == 1 and api.posts[0][:2] == ("POST", "/api/v1/tools/create"),
+          "tool: a fresh instance -> exactly one POST to /tools/create", str(post_paths(api)))
+    tool_create = api.posts[0][2]
+    check(tool_create.get("access_grants") == iv.PUBLIC_GRANT,
+          "tool: the create body carries the public grant", str(tool_create.get("access_grants")))
+    check(all(set(g) == {"principal_type", "principal_id", "permission"}
+              for g in tool_create.get("access_grants") or []),
+          "tool: the create grants are per-principal rows, not a flat allow-all")
+
+    # 10d. a private skill: update without grants, then the access merge
+    api = FakeApi({f"/api/v1/skills/id/{iv.SKILL_ID}":
+                   (200, {"version_id": "v1", "access_grants": []})})
+    iv.install_skill(api, True)
+    check(post_paths(api) == [f"/api/v1/skills/id/{iv.SKILL_ID}/update",
+                              f"/api/v1/skills/id/{iv.SKILL_ID}/access/update"],
+          "skill: a private skill is updated, then granted", str(post_paths(api)))
+    body = post_bodies(api)[f"/api/v1/skills/id/{iv.SKILL_ID}/update"]
+    check("access_grants" not in body and body.get("expected_version_id") == "v1",
+          "skill: the /update body pins version_id and carries no access_grants", str(body))
+
+    # 10e. a skill that is already public: the update only
+    api = FakeApi({f"/api/v1/skills/id/{iv.SKILL_ID}":
+                   (200, {"version_id": "v1", "access_grants": iv.PUBLIC_GRANT})})
+    iv.install_skill(api, True)
+    check(post_paths(api) == [f"/api/v1/skills/id/{iv.SKILL_ID}/update"],
+          "skill: already public -> update only", str(post_paths(api)))
+
+    # 10f. the create contract 0.13.3 enforces (models/access_grants.py): the
+    # flat whole allow-all `access_control` ({"read": ["*"]}) is rejected with a
+    # 403 by validate_access_grants, while per-principal rows are accepted on
+    # 0.12.3 and 0.13.3 alike. A live server isn't reachable in-process, so the
+    # documented rule is mirrored and pinned against the bodies we send.
+    def accepted_by_0133(body):
+        return (not isinstance(body.get("access_control"), dict)
+                and all(set(g) <= {"principal_type", "principal_id", "permission"}
+                        for g in body.get("access_grants") or []))
+
+    api = FakeApi({})
+    iv.install_skill(api, True)
+    check(len(api.posts) == 1 and api.posts[0][:2] == ("POST", "/api/v1/skills/create"),
+          "skill: a fresh instance -> exactly one POST to /skills/create", str(post_paths(api)))
+    skill_create = api.posts[0][2]
+    check(skill_create.get("access_grants") == iv.PUBLIC_GRANT and "access_control" not in skill_create,
+          "skill: the create body sends per-principal rows, never a flat access_control",
+          str(skill_create.get("access_grants")))
+    check(accepted_by_0133({"id": iv.SKILL_ID, "access_grants": iv.PUBLIC_GRANT}),
+          "contract: per-principal rows are what 0.12.3 and 0.13.3 both accept")
+    check(not accepted_by_0133({"id": iv.SKILL_ID, "access_control": {"read": ["*"]}}),
+          "contract: a flat allow-all access_control is what 0.13.3's create rejects")
+
+    # 10g. a skill an admin switched off: /update alone leaves it disabled forever,
+    # so re-enable it, mirroring install_tool (is_active + a toggle route exist on
+    # 0.12.3 and 0.13.3 alike; the create path needs nothing, a new skill is active)
+    api = FakeApi({f"/api/v1/skills/id/{iv.SKILL_ID}":
+                   (200, {"version_id": "v1", "is_active": False, "access_grants": []}),
+                   (f"POST", f"/api/v1/skills/id/{iv.SKILL_ID}/toggle"): (200, {})})
+    iv.install_skill(api, True)
+    check(post_paths(api) == [f"/api/v1/skills/id/{iv.SKILL_ID}/update",
+                              f"/api/v1/skills/id/{iv.SKILL_ID}/access/update",
+                              f"/api/v1/skills/id/{iv.SKILL_ID}/toggle"],
+          "skill: a disabled skill is updated, granted, and re-enabled", str(post_paths(api)))
+    check(api.posts[2] == ("POST", f"/api/v1/skills/id/{iv.SKILL_ID}/toggle", {}),
+          "skill: the re-enable is a POST of {} to the skill toggle route", str(api.posts[2]))
+
+    # 10h. /access/update REPLACES every grant: a re-install must send the existing
+    # hand-added grants plus the public one, or it wipes sharing an admin set up.
+    # Each row is rebuilt as the three grant keys (_plain_grants), so server-only
+    # keys a host adds to a stored row (id, resource_type, created_at) are not
+    # echoed back into the payload.
+    existing_grant = {"principal_type": "group", "principal_id": "g2", "permission": "read"}
+    expected_merge = {"access_grants": [existing_grant, *iv.PUBLIC_GRANT]}
+
+    api = FakeApi({f"/api/v1/skills/id/{iv.SKILL_ID}":
+                   (200, {"version_id": "v1", "access_grants": [existing_grant]})})
+    iv.install_skill(api, True)
+    check(post_paths(api) == [f"/api/v1/skills/id/{iv.SKILL_ID}/update",
+                              f"/api/v1/skills/id/{iv.SKILL_ID}/access/update"],
+          "skill: no is_active key in the payload -> no toggle POST", str(post_paths(api)))
+    check(post_bodies(api)[f"/api/v1/skills/id/{iv.SKILL_ID}/access/update"] == expected_merge,
+          "skill: the merge resends the existing grant plus the public one, exactly",
+          str(post_bodies(api).get(f"/api/v1/skills/id/{iv.SKILL_ID}/access/update")))
+
+    api = FakeApi({f"/api/v1/tools/id/{iv.TOOL_ID}":
+                   (200, {"id": iv.TOOL_ID, "access_grants": [existing_grant]})})
+    iv.install_tool(api, True)
+    check(post_paths(api) == [f"/api/v1/tools/id/{iv.TOOL_ID}/update",
+                              f"/api/v1/tools/id/{iv.TOOL_ID}/access/update"],
+          "tool: hand-added grants survive the merge (an active tool is not toggled)",
+          str(post_paths(api)))
+    check(post_bodies(api)[f"/api/v1/tools/id/{iv.TOOL_ID}/access/update"] == expected_merge,
+          "tool: the merge resends the existing grant plus the public one, exactly",
+          str(post_bodies(api).get(f"/api/v1/tools/id/{iv.TOOL_ID}/access/update")))
+
+    # 10j. a filter read-back with no is_active key: no toggle POST
+    api = FakeApi({f"/api/v1/functions/id/{iv.FILTER_ID}":
+                   (200, {"id": iv.FILTER_ID, "name": iv.FILTER_NAME,
+                          "content": (ROOT / "filter.py").read_text(encoding="utf-8"),
+                          "meta": {"description": iv.FILTER_DESCRIPTION},
+                          "is_global": True})})
+    iv.install_filter(api)
+    check(not any(p.endswith("/toggle") for _, p, _ in api.posts),
+          "filter: a read-back with no is_active key posts no toggle", str(post_paths(api)))
+
+
+
+    # a seeded row carrying server-only keys is stripped to the three keys
+    # before being posted back
+    decorated = {**existing_grant, "id": "g-1", "resource_type": "skill", "resource_id": iv.SKILL_ID,
+                  "created_at": 1}
+    api = FakeApi({f"/api/v1/skills/id/{iv.SKILL_ID}":
+                   (200, {"version_id": "v1", "access_grants": [decorated]})})
+    iv.install_skill(api, True)
+    check(post_bodies(api)[f"/api/v1/skills/id/{iv.SKILL_ID}/access/update"] == expected_merge,
+          "skill: a seeded row with server-only keys is stripped to the three grant keys",
+          str(post_bodies(api).get(f"/api/v1/skills/id/{iv.SKILL_ID}/access/update")))
+
+    # 10i. a host where a plain admin is refused on the toggle route (the resource
+    # belongs to another account: no write grant, BYPASS_ADMIN_ACCESS_CONTROL off —
+    # routers/tools.py:377, routers/skills.py:456): the update and access/update
+    # writes have already been posted, and the refusal is reported, not raised.
+    api = FakeApi({f"/api/v1/tools/id/{iv.TOOL_ID}":
+                   (200, {"id": iv.TOOL_ID, "is_active": False, "access_grants": []}),
+                   (f"POST", f"/api/v1/tools/id/{iv.TOOL_ID}/toggle"): (403, {"detail": "forbidden"})})
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            iv.install_tool(api, True)
+    except iv.ApiError:
+        check(False, "tool: a refused toggle is reported, not raised", "install_tool raised")
+    else:
+        check("not re-enabled (toggle refused)" in buf.getvalue(),
+              "tool: a refused toggle is reported, not raised", buf.getvalue())
+        check(post_paths(api) == [f"/api/v1/tools/id/{iv.TOOL_ID}/update",
+                                  f"/api/v1/tools/id/{iv.TOOL_ID}/access/update",
+                                  f"/api/v1/tools/id/{iv.TOOL_ID}/toggle"],
+              "tool: update and access/update were posted before the refused toggle",
+              str(post_paths(api)))
+        check("access_grants" not in post_bodies(api)[f"/api/v1/tools/id/{iv.TOOL_ID}/update"],
+              "tool: the 0.13.3 /update body carries no access_grants")
+
+    api = FakeApi({f"/api/v1/skills/id/{iv.SKILL_ID}":
+                   (200, {"version_id": "v1", "is_active": False, "access_grants": []}),
+                   (f"POST", f"/api/v1/skills/id/{iv.SKILL_ID}/toggle"): (403, {"detail": "forbidden"})})
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            iv.install_skill(api, True)
+    except iv.ApiError:
+        check(False, "skill: a refused toggle is reported, not raised", "install_skill raised")
+    else:
+        check("not re-enabled (toggle refused)" in buf.getvalue(),
+              "skill: a refused toggle is reported, not raised", buf.getvalue())
+        check(post_paths(api) == [f"/api/v1/skills/id/{iv.SKILL_ID}/update",
+                                  f"/api/v1/skills/id/{iv.SKILL_ID}/access/update",
+                                  f"/api/v1/skills/id/{iv.SKILL_ID}/toggle"],
+              "skill: update and access/update were posted before the refused toggle",
+              str(post_paths(api)))
+        check("access_grants" not in post_bodies(api)[f"/api/v1/skills/id/{iv.SKILL_ID}/update"]
+              and post_bodies(api)[f"/api/v1/skills/id/{iv.SKILL_ID}/update"].get("expected_version_id") == "v1",
+              "skill: the /update body pins version_id and carries no access_grants")
+
 
     # 9. a self-signed HTTPS server: default fails with advice, both escapes work
     if not shutil.which("openssl"):

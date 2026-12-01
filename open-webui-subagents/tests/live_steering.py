@@ -22,12 +22,12 @@ def child_run(api, child):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://localhost:3112")
-    ap.add_argument("--email", default="admin@example.com")
-    ap.add_argument("--password", default="sub-admin")
+    L.add_auth_args(ap)
     ap.add_argument("--model", default="qwen3.8-27b")
     ap.add_argument("--timeout", type=int, default=600)
     a = ap.parse_args()
-    api = L.Api(a.base_url).signin(a.email, a.password)
+    L.validate_other_args(a)
+    api = L.connect(a)
 
     print("== nesting: worker delegates to reviewer")
     cid, am = L.send(api, a.model, "Delegate to the worker agent with the subagent tool. The worker's task, verbatim: "
@@ -37,8 +37,10 @@ def main():
     print("parent chat:", cid)
     idx = L.wait(lambda: L.run_index(api, cid), a.timeout, "worker indexed")
     wid, wchild = next(iter(idx.items()))
+    wchild = L.child_chat(wchild)
     sub = L.wait(lambda: L.run_index(api, wchild), a.timeout, "reviewer indexed on the worker's chat", step=3)
     rid, rchild = next(iter(sub.items()))
+    rchild = L.child_chat(rchild)
     rr = child_run(api, rchild)
     check("nest: reviewer spawned from the worker's own chat", rr.get("agent") == "reviewer" and rr.get("lineage") == ["worker"], rr.get("lineage"))
     final = L.wait(lambda: (r := child_run(api, wchild)).get("status") not in (None, "running") and r, a.timeout, "worker finished", step=3)
@@ -53,6 +55,7 @@ def main():
                        "the printing press, with sections.' Then end your turn.")
     idx2 = L.wait(lambda: L.run_index(api, cid2), a.timeout, "run indexed")
     run2, child2 = next(iter(idx2.items()))
+    child2 = L.child_chat(child2)
     L.wait(lambda: L.messages(api, cid2)[am2].get("done"), a.timeout, "parent turn")
     _, am3 = L.send(api, a.model, f"Call subagent_tasks with action='message', ids=['{run2}'], text='Also mention Gutenberg's birth year.' "
                     "Then reply with the tool output verbatim.", chat_id=cid2)
@@ -76,6 +79,7 @@ def main():
                        "history of bridges, with many sections.' Then end your turn.")
     idx3 = L.wait(lambda: L.run_index(api, cid3), a.timeout, "run indexed")
     run3, child3 = next(iter(idx3.items()))
+    child3 = L.child_chat(child3)
     L.wait(lambda: L.messages(api, cid3)[am5].get("done"), a.timeout, "parent turn")
     _, am6 = L.send(api, a.model, f"Call subagent_tasks with action='interrupt', ids=['{run3}'], text='Stop the essay. Instead answer only: "
                     "what is the longest bridge in the world? One sentence.' Reply with the tool output verbatim.", chat_id=cid3)

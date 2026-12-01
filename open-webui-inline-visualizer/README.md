@@ -285,7 +285,7 @@ python tests/probe_chat.py "…"               # one-prompt diagnostic (tool cal
 
 `e2e.py` proves the things unit tests cannot: a **base model** — no model entry, nothing attached — receives the
 tool from the filter, calls it, and the embed is painted inline; the preflight round-trip works and live theme
-sync follows the app. The reference instance for this repo is Open WebUI **0.12.3** with **qwen3.8-27b** served
+sync follows the app. The reference instance for this repo is Open WebUI **0.13.3** with **qwen3.8-27b** served
 from `http://eagle.lan:8080/v1`. Turning the filter off is the negative control: the same prompt then produces
 text with no embed.
 

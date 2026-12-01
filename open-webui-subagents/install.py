@@ -346,11 +346,11 @@ def _plain_grants(grants) -> list[dict]:
 
 
 def grants_to_send(existing, public: bool) -> list[dict] | None:
-    """The `access_grants` field for an update, or None to leave sharing alone.
+    """The `access_grants` field for an access/update, or None to leave sharing alone.
 
-    Both endpoints replace every grant when the field is sent, so send the
-    existing grants plus the public read grant, and only when it is missing.
-    A --private run never strips sharing an admin set up.
+    The /access/update endpoint replaces every grant when it is sent, so send the
+    existing grants plus the public read grant, and only when the public grant is
+    missing. A --private run never strips sharing an admin set up.
     """
     if not public:
         return None
@@ -375,19 +375,39 @@ def upsert_tool(api: Api, ids: Ids, content: str, public: bool) -> str:
         report("tool", "created", ids.tool, f"({len(content)} bytes)")
         return "created"
 
+    meta = dict(existing.get("meta") or {})
+    # The 0.13.3 tool update endpoint excludes access_grants from its write, so
+    # sharing is a separate access/update call (that route exists in 0.12.3 too).
+    content_same = (existing.get("content") == replace_imports(content)
+                    and existing.get("name") == TOOL_NAME
+                    and meta.get("description") == TOOL_DESCRIPTION)
     # Every user's request carries the tool id, so every user needs read access.
     grants = grants_to_send(existing.get("access_grants"), public)
-    meta = dict(existing.get("meta") or {})
-    if (existing.get("content") == replace_imports(content) and existing.get("name") == TOOL_NAME
-            and meta.get("description") == TOOL_DESCRIPTION and grants is None):
+    # 0.12.3 has no is_active key; a missing key means the tool is active.
+    inactive = existing.get("is_active", True) is False
+
+    if content_same and grants is None and not inactive:
         report("tool", "unchanged", ids.tool)
         return "unchanged"
-    meta["description"] = TOOL_DESCRIPTION
-    form = {"id": ids.tool, "name": TOOL_NAME, "content": content, "meta": meta}
+
+    notes = []
+    if not content_same:
+        api.post(f"/api/v1/tools/id/{ids.tool}/update",
+                 {"id": ids.tool, "name": TOOL_NAME, "content": content,
+                  "meta": dict(meta, description=TOOL_DESCRIPTION)})
     if grants is not None:
-        form["access_grants"] = grants
-    api.post(f"/api/v1/tools/id/{ids.tool}/update", form)
-    report("tool", "updated", ids.tool, f"({len(content)} bytes)")
+        api.post(f"/api/v1/tools/id/{ids.tool}/access/update", {"access_grants": grants})
+    if inactive:
+        try:
+            api.post(f"/api/v1/tools/id/{ids.tool}/toggle", {})
+            notes.append("enabled")
+        except ApiError as exc:
+            # The toggle route (0.13.3 routers/tools.py:377) needs ownership or a write
+            # grant, or an admin with BYPASS_ADMIN_ACCESS_CONTROL; the /update and
+            # /access/update above accept a plain admin, so the content and the grants are
+            # already written. Report the refused re-enable instead of killing the run.
+            notes.append(f"not re-enabled (toggle refused, HTTP {exc.status})")
+    report("tool", "updated", ids.tool, f"({', '.join(notes)})" if notes else "")
     return "updated"
 
 
@@ -412,7 +432,7 @@ def upsert_filter(api: Api, ids: Ids, content: str) -> str:
     # Both toggles flip, so read the current state first: the install stays idempotent.
     current = api.get_or_none(path, absent=(401, 404)) or {}
     toggled = []
-    if not current.get("is_active"):
+    if current.get("is_active", True) is False:
         api.post(f"{path}/toggle", {})
         toggled.append("enabled")
     if not current.get("is_global"):
@@ -424,13 +444,14 @@ def upsert_filter(api: Api, ids: Ids, content: str) -> str:
     return state
 
 
-# Open WebUI 0.12.3's builtin tool categories (utils/tools.py `is_builtin_tool_enabled`). A model's
-# meta.builtinTools maps each to a bool and an absent key means ON — so an agent that should not write
-# notes or memories has to say so. Measured: a "read-only" researcher created a stray note via write_note.
+# Open WebUI 0.12.3's built-in tool categories (utils/tools.py `is_builtin_tool_enabled`),
+# plus `tools` (the `create_tool` category added in 0.13.3). A model's meta.builtinTools
+# maps each to a bool; an absent key means ON, so an agent that should not use one has to
+# say so. Measured: a "read-only" researcher created a stray note via write_note.
 # `subagents` is the replaced built-in delegate_task; it stays off for every agent.
 BUILTIN_CATEGORIES = ("automations", "calendar", "channels", "chats", "code_interpreter", "files",
                       "image_generation", "knowledge", "memory", "notes", "notifications", "skills",
-                      "subagents", "tasks", "time", "user_input", "web_search")
+                      "subagents", "tasks", "time", "tools", "user_input", "web_search")
 
 
 def builtin_tools_map(enabled: list[str]) -> dict:
@@ -516,7 +537,7 @@ def build_agent_models(agents: list[dict], ids: Ids, base_model: str, fallback_m
     return models
 
 
-def merge_agent_model(desired: dict, existing: dict, public: bool, explicit_base: bool) -> dict:
+def merge_agent_model(desired: dict, existing: dict, explicit_base: bool) -> dict:
     """The update payload: installer-owned fields from `desired`, the rest kept.
 
     Owned: name, description, the system prompt, function calling, builtinTools, the
@@ -550,9 +571,6 @@ def merge_agent_model(desired: dict, existing: dict, public: bool, explicit_base
     base = desired["base_model_id"] if explicit_base or not existing.get("base_model_id") \
         else existing["base_model_id"]
     form = {"id": desired["id"], "base_model_id": base, "name": desired["name"], "meta": meta, "params": params}
-    grants = grants_to_send(existing.get("access_grants"), public)
-    if grants is not None:
-        form["access_grants"] = grants
     return form
 
 
@@ -561,15 +579,24 @@ def upsert_agent_model(api: Api, desired: dict, existing: dict | None, public: b
         api.post("/api/v1/models/create", desired)
         report("model", "created", desired["id"])
         return "created"
-    form = merge_agent_model(desired, existing, public, explicit_base)
-    unchanged = ("access_grants" not in form and form["name"] == existing.get("name")
-                 and form["base_model_id"] == existing.get("base_model_id")
-                 and form["meta"] == (existing.get("meta") or {}) and form["params"] == (existing.get("params") or {}))
-    if unchanged:
+    form = merge_agent_model(desired, existing, explicit_base)
+    # The 0.13.3 model update endpoint excludes access_grants from its write, so
+    # sharing is a separate access/update call (that route exists in 0.12.3 too).
+    grants = grants_to_send(existing.get("access_grants"), public)
+    content_same = (form["name"] == existing.get("name")
+                    and form["base_model_id"] == existing.get("base_model_id")
+                    and form["meta"] == (existing.get("meta") or {})
+                    and form["params"] == (existing.get("params") or {}))
+    if content_same and grants is None:
         report("model", "unchanged", desired["id"])
         return "unchanged"
-    api.post("/api/v1/models/model/update", form)
-    report("model", "updated", desired["id"])
+    notes = []
+    if not content_same:
+        api.post("/api/v1/models/model/update", form)
+    if grants is not None:
+        api.post("/api/v1/models/model/access/update", {"id": desired["id"], "access_grants": grants})
+        notes.append("shared")
+    report("model", "updated", desired["id"], f"({', '.join(notes)})" if notes else "")
     return "updated"
 
 

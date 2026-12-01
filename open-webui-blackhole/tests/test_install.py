@@ -2,8 +2,8 @@
 
 The fake is an in-process adapter at the `api` seam every step function already
 takes: `FakeApi` keeps tools and functions in memory and answers like Open WebUI
-0.12.3 does where it matters to the installer (401 for an unknown function,
-access grants replaced only when sent, toggles that flip). The step functions
+0.12.3 / 0.13.3 does where it matters to the installer (401 for an unknown function,
+tool sharing replaced only via `/access/update`, toggles that flip). The step functions
 and `main()` are driven in-process against it; one thin subprocess smoke test
 covers the real CLI's argparse and exit codes. Every request is recorded, so
 the tests assert exact payloads.
@@ -49,11 +49,15 @@ def grant(principal_type, principal_id, permission, resource="x"):
 
 
 class State:
-    def __init__(self):
+    def __init__(self, host: str = "0.13.3"):
+        self.host = host
         self.tools: dict[str, dict] = {}
         self.functions: dict[str, dict] = {}
         self.calls: list[tuple[str, str, object]] = []
         self.base_urls: list[str] = []
+        # A host on which a plain admin is refused on the tool toggle route
+        # (owner / write grant / admin bypass only, routers/tools.py:377).
+        self.tool_toggle_refused = False
 
     def writes(self):
         return [c for c in self.calls if c[0] != "GET"]
@@ -170,8 +174,11 @@ def make_handler(state: State):
 class FakeApi(inst.Api):
     """In-process adapter at the `api` seam: the installer's call surface, no sockets.
 
-    Answers like Open WebUI 0.12.3 where the installer cares, and records every
-    call so the tests can assert exact payloads.
+    Answers like Open WebUI 0.12.3 / 0.13.3 where the installer cares: 0.12.3
+    applies `access_grants` on `/update` and has no tool toggle route; 0.13.3
+    ignores them there, replaces grants only via `/access/update`, and flips
+    `is_active` on toggle. Every call is recorded, so the tests assert exact
+    payloads.
     """
 
     def __init__(self, state, base_url=FAKE_URL, token=None, ssl_context=None):
@@ -208,7 +215,8 @@ class FakeApi(inst.Api):
             s.tools[body["id"]] = {**body, "content": stored(body["content"]), "user_id": "u1",
                                    "access_grants": [grant(g["principal_type"], g["principal_id"],
                                                            g["permission"], body["id"])
-                                                     for g in body.get("access_grants") or []]}
+                                                     for g in body.get("access_grants") or []],
+                                   **({"is_active": True} if s.host == "0.13.3" else {})}
             return s.tools[body["id"]]
         if path.startswith("/api/v1/tools/id/"):
             tid, _, action = path[len("/api/v1/tools/id/"):].partition("/")
@@ -219,10 +227,23 @@ class FakeApi(inst.Api):
             if action == "update":
                 tool = s.tools[tid]
                 tool.update({k: body[k] for k in ("name", "meta")}, content=stored(body["content"]))
-                if body.get("access_grants") is not None:
+                # 0.13.3's /update drops access_grants (routers/tools.py:634).
+                if s.host == "0.12.3" and body.get("access_grants") is not None:
                     tool["access_grants"] = [grant(g["principal_type"], g["principal_id"], g["permission"],
                                                    tid) for g in body.get("access_grants")]
                 return tool
+            if action == "access/update":
+                # /access/update replaces every grant; 0.12.3 has the route too.
+                s.tools[tid]["access_grants"] = [grant(g["principal_type"], g["principal_id"], g["permission"],
+                                                       tid) for g in body.get("access_grants") or []]
+                return s.tools[tid]
+            if action == "toggle":
+                if s.host == "0.12.3":
+                    raise inst.ApiError(404, method, path, "no route")
+                if s.tool_toggle_refused:
+                    raise inst.ApiError(403, method, path, "forbidden")
+                s.tools[tid]["is_active"] = not s.tools[tid]["is_active"]
+                return s.tools[tid]
             if action == "delete" and method == "DELETE":
                 del s.tools[tid]
                 return True
@@ -254,9 +275,9 @@ class FakeApi(inst.Api):
 
 
 @contextlib.contextmanager
-def fake_api():
+def fake_api(host: str = "0.13.3"):
     """Drive the step functions and main() in-process: install.Api becomes a FakeApi."""
-    state = State()
+    state = State(host)
     real = inst.Api
     inst.Api = lambda base_url, token=None, ssl_context=None: FakeApi(state, base_url, token=token, ssl_context=ssl_context)
     try:
@@ -455,9 +476,130 @@ def test_private() -> None:
         # a public run then adds the grant on top of the existing ones
         before = len(state.writes())
         code, out = run(FAKE_URL, "--token", ADMIN_JWT)
-        updates = {p: b for _, p, b in state.writes()[before:] if p.endswith("/update")}
-        assert code == 0 and set(updates) == {"/api/v1/tools/id/blackhole_recall/update"}, str(set(updates))
-        assert updates["/api/v1/tools/id/blackhole_recall/update"]["access_grants"] == [dict(inst.PUBLIC_GRANT)]
+        writes = state.writes()[before:]
+        assert code == 0 and [p for _, p, _ in writes] == ["/api/v1/tools/id/blackhole_recall/access/update"], str(writes)
+        assert {p: b for _, p, b in writes}["/api/v1/tools/id/blackhole_recall/access/update"] == \
+            {"access_grants": [dict(inst.PUBLIC_GRANT)]}, str(writes)
+
+
+def test_update_sends_grants_via_access_update() -> None:
+    src = sources()
+    with fake_api() as state:
+        # a stale tool with no grants: content and sharing each need their own write
+        state.tools["blackhole_recall"] = {"id": "blackhole_recall", "name": inst.TOOL_NAME,
+                                           "content": stored("stale"), "meta": {"description": inst.TOOL_DESCRIPTION},
+                                           "is_active": True, "access_grants": []}
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
+        assert code == 0, out
+        writes = {p: b for _, p, b in state.writes()}
+        update = writes["/api/v1/tools/id/blackhole_recall/update"]
+        assert "access_grants" not in update, "0.13.3 /update no longer carries the field"
+        assert update["content"] == src["tool.py"]
+        assert writes["/api/v1/tools/id/blackhole_recall/access/update"] == {"access_grants": [dict(inst.PUBLIC_GRANT)]}
+        stored_grants = state.tools["blackhole_recall"]["access_grants"]
+        assert inst._grant_key(inst.PUBLIC_GRANT) in {inst._grant_key(g) for g in stored_grants}, str(stored_grants)
+
+
+def test_update_merges_existing_nonpublic_grants() -> None:
+    # /access/update replaces every grant for the resource, so this merge (the
+    # admin's existing non-public grant + the public one) is the only thing that
+    # keeps hand-added sharing from being wiped by a re-install. Every other test
+    # seeds grants as [] or already-public, so that branch never ran there.
+    state_row = grant("group", "g2", "read", "blackhole_recall")
+    with fake_api() as state:
+        state.tools["blackhole_recall"] = {"id": "blackhole_recall", "name": inst.TOOL_NAME,
+                                           "content": stored(sources()["tool.py"]),
+                                           "meta": {"description": inst.TOOL_DESCRIPTION},
+                                           "is_active": True, "access_grants": [state_row]}
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
+        assert code == 0, out
+        tool_writes = [(m, p, b) for m, p, b in state.writes() if "/tools/id/" in p]
+        expected = {"access_grants": [{"principal_type": "group", "principal_id": "g2", "permission": "read"},
+                                       dict(inst.PUBLIC_GRANT)]}
+        assert tool_writes == [("POST", "/api/v1/tools/id/blackhole_recall/access/update", expected)], str(tool_writes)
+        stored_grants = state.tools["blackhole_recall"]["access_grants"]
+        assert stored_grants == [state_row, grant("user", "*", "read", "blackhole_recall")], \
+            f"both grants survive the replace: {stored_grants}"
+
+
+def test_inactive_tool_is_reenabled() -> None:
+    with fake_api() as state:
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
+        assert code == 0, out
+        state.tools["blackhole_recall"]["is_active"] = False
+        before = len(state.writes())
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
+        assert code == 0, out
+        assert state.writes()[before:] == [("POST", "/api/v1/tools/id/blackhole_recall/toggle", {})], \
+            f"exactly one toggle: {state.writes()[before:]}"
+        assert state.tools["blackhole_recall"]["is_active"] is True
+        before = len(state.writes())
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
+        assert code == 0 and state.writes()[before:] == [], "third run: the tool is already active"
+
+
+def test_refused_toggle_is_reported_not_fatal() -> None:
+    # A host with BYPASS_ADMIN_ACCESS_CONTROL=false and a tool owned by another
+    # account: /update and /access/update answer for a plain admin, but the
+    # toggle route is refused with 403 (routers/tools.py:377). The install must
+    # not abort: both earlier writes have landed and the refusal is reported.
+    src = sources()
+    with fake_api() as state:
+        state.tool_toggle_refused = True
+        state.tools["blackhole_recall"] = {"id": "blackhole_recall", "name": inst.TOOL_NAME,
+                                           "content": stored("stale"),
+                                           "meta": {"description": inst.TOOL_DESCRIPTION},
+                                           "is_active": False, "access_grants": []}
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
+        assert code == 0, "a refused toggle must not abort an otherwise-successful install"
+        tool_writes = [(m, p, b) for m, p, b in state.writes() if "/tools/id/" in p]
+        assert [p for _, p, _ in tool_writes] == [
+            "/api/v1/tools/id/blackhole_recall/update",
+            "/api/v1/tools/id/blackhole_recall/access/update",
+            "/api/v1/tools/id/blackhole_recall/toggle"], str(tool_writes)
+        assert tool_writes[0][2] == {"id": "blackhole_recall", "name": inst.TOOL_NAME,
+                                     "content": src["tool.py"],
+                                     "meta": {"description": inst.TOOL_DESCRIPTION}}, \
+            "the content update was posted before the refused toggle"
+        assert tool_writes[1][2] == {"access_grants": [dict(inst.PUBLIC_GRANT)]}, \
+            "the grant write was posted before the refused toggle"
+        assert state.tools["blackhole_recall"]["access_grants"] == \
+            [grant("user", "*", "read", "blackhole_recall")], "the grant write landed"
+        assert state.tools["blackhole_recall"]["is_active"] is False, "the refused toggle did not flip"
+        lines = flat(out)
+        assert [l for l in lines if "updated" in l and l.startswith("tool")] == [
+            f"tool updated blackhole_recall ({len(src['tool.py'])} bytes, shared, not re-enabled (toggle refused))"], out
+
+
+def test_0123_host_shape() -> None:
+    with fake_api(host="0.12.3") as state:
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
+        assert code == 0, out
+        assert "is_active" not in state.tools["blackhole_recall"], "0.12.3 tools have no is_active key"
+        before = len(state.writes())
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
+        assert code == 0 and state.writes()[before:] == [], f"0.12.3 reinstall: no writes: {state.writes()[before:]}"
+        assert not any(p.endswith("/tools/id/blackhole_recall/toggle") for _, p, _ in state.writes()), \
+            "0.12.3 has no tool toggle route: the installer never calls it"
+
+
+def test_function_missing_is_active_makes_no_toggle() -> None:
+    # A function read-back whose JSON omits is_active (0.12.3 functions carry no
+    # is_active key) must not be read as inactive: the toggle would flip a working
+    # function off. Mirrors the tool pin in test_0123_host_shape.
+    with fake_api() as state:
+        src = sources()
+        state.functions["blackhole_filter"] = {
+            "id": "blackhole_filter", "name": inst.FILTER_NAME,
+            "content": stored(src["filter.py"]), "type": "filter",
+            "meta": {"description": inst.FILTER_DESCRIPTION},
+            "is_global": True}
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT)
+        assert code == 0, out
+        toggles = [p for _, p, _ in state.writes() if "/toggle" in p]
+        assert not any("blackhole_filter" in p for p in toggles), \
+            f"keyless filter: no toggle: {toggles}"
+        assert any(l.startswith("function unchanged blackhole_filter") for l in flat(out)), out
 
 
 def test_missing_sources() -> None:

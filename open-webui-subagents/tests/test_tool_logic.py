@@ -180,6 +180,16 @@ r.salvaged_from = "non-conforming"
 check("block: salvage is labelled", "[salvaged: non-conforming" in T.render_run_block(r, 30000, 1000))
 check("block: max_output clips the copy only", "[output truncated" in T.render_run_block(rec(status="done", finished_at=1, answered=True, result="z" * 50), 10, 1) )
 check("block: failed without answer says so", "(no final answer" in T.render_run_block(rec(status="failed", finished_at=1), 100, 1))
+blk = T.render_run_block(rec(status="failed", finished_at=1, answered=True, result="half done", salvaged_from="non-conforming", error="boom"), 30000, 1000)
+check("block: failed run shows partial output",
+      "Partial output" in blk and "half done" in blk and "Error: boom" in blk and "[salvaged:" not in blk, blk)
+check("block: failed run's salvage reason is named in the headline parentheses",
+      "Partial output (the last text this failed run produced, salvaged from non-conforming):" in blk, blk)
+check("block: failed run without a salvage reason keeps the plain headline",
+      "Partial output (the last text this failed run produced):" in T.render_run_block(
+          rec(status="failed", finished_at=1, answered=True, result="half done", error="boom"), 30000, 1000))
+check("block: failed partial is clipped by max_output",
+      "[output truncated" in T.render_run_block(rec(status="failed", finished_at=1, answered=True, result="z" * 50, salvaged_from="non-conforming"), 10, 1))
 
 # --- ledger + briefing -------------------------------------------------------------
 L = T.Ledger(window=1.2)

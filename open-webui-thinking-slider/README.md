@@ -78,4 +78,4 @@ Re-running is idempotent. Options:
 
 ## Requirements
 
-Open WebUI 0.12.3 (Model controls with `display: slider`). The filter needs only `pydantic`, which Open WebUI ships; the installer is standard-library Python 3.10+.
+Open WebUI >= 0.12.3, verified on 0.12.3 and 0.13.3 (Model controls with `display: slider`). The filter needs only `pydantic`, which Open WebUI ships; the installer is standard-library Python 3.10+.

@@ -860,7 +860,12 @@ def render_run_block(rec: RunRecord, max_output: int, now: float) -> str:
     if rec.error:
         lines.append(f"Error: {rec.error}")
     if rec.answered and rec.result:
-        if rec.salvaged_from:
+        if rec.status == "failed":
+            if rec.salvaged_from:
+                lines.append(f"Partial output (the last text this failed run produced, salvaged from {rec.salvaged_from}):")
+            else:
+                lines.append("Partial output (the last text this failed run produced):")
+        elif rec.salvaged_from:
             lines.append(f"[salvaged: {rec.salvaged_from} — not a clean answer; check the session if it matters]")
         lines.append("")
         lines.append(clip(extract_result_text(rec.result), max_output))

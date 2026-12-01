@@ -301,19 +301,59 @@ def skill_files() -> list[dict]:
 PUBLIC_GRANT = [{"principal_type": "user", "principal_id": "*", "permission": "read"}]
 
 
+def _grant_key(grant: dict) -> tuple:
+    return (grant.get("principal_type"), grant.get("principal_id"), grant.get("permission"))
+
+
+def _plain_grants(grants) -> list[dict]:
+    return [{"principal_type": g.get("principal_type"), "principal_id": g.get("principal_id"),
+             "permission": g.get("permission")} for g in grants or []]
+
+
+def grants_to_send(existing, public: bool) -> list[dict] | None:
+    """The `access_grants` field for an /access/update write, or None to leave
+    sharing alone.
+
+    The endpoint replaces every grant when the field is sent, so send the
+    existing grants plus the public read grant, and only when it is missing.
+    A --private run never strips sharing an admin set up.
+    """
+    if not public:
+        return None
+    current = _plain_grants(existing)
+    if any(_grant_key(g) == _grant_key(PUBLIC_GRANT[0]) for g in current):
+        return None
+    return current + [dict(PUBLIC_GRANT[0])]
+
+
 def install_tool(api: Api, public: bool) -> None:
     content = TOOL_FILE.read_text(encoding="utf-8")
-    existing = next((t for t in api.get("/api/v1/tools/") if t.get("id") == TOOL_ID), None)
+    # 0.13.3's tool list hides inactive tools (active_only=True), so a list scan
+    # would miss an admin-disabled tool and wrongly take the create path: fetch by id.
+    existing = api.get_or_none(f"/api/v1/tools/id/{TOOL_ID}", absent=(401, 404))
     form = {"id": TOOL_ID, "name": TOOL_NAME, "content": content,
             "meta": {"description": TOOL_DESCRIPTION}}
-    # Every user's request carries the tool id, so every user needs read access.
-    # Sending the grant on update too makes an older private install converge.
-    if public:
-        form["access_grants"] = PUBLIC_GRANT
     if existing:
+        # Every user's request carries the tool id, so every user needs read access.
+        # Sharing merges via /access/update: 0.13.3's /update drops access_grants
+        # from the write (0.12.3 has the endpoint too, so one code path serves both).
         api.post(f"/api/v1/tools/id/{TOOL_ID}/update", form)
+        grants = grants_to_send(existing.get("access_grants"), public)
+        if grants is not None:
+            api.post(f"/api/v1/tools/id/{TOOL_ID}/access/update", {"access_grants": grants})
+        if existing.get("is_active", True) is False:
+            # The toggle route admits the owner, a write grant, or an admin with
+            # BYPASS_ADMIN_ACCESS_CONTROL (routers/tools.py:377): a plain admin is
+            # refused (403) here while the writes above already succeeded.
+            try:
+                api.post(f"/api/v1/tools/id/{TOOL_ID}/toggle", {})
+                print("  tool   enabled")
+            except ApiError:
+                print("  tool   not re-enabled (toggle refused)")
         print(f"  tool   updated  {TOOL_ID} ({len(content)} bytes)")
     else:
+        if public:
+            form["access_grants"] = PUBLIC_GRANT
         api.post("/api/v1/tools/create", form)
         print(f"  tool   created  {TOOL_ID} ({len(content)} bytes)")
 
@@ -328,8 +368,6 @@ def install_skill(api: Api, public: bool) -> None:
             break
     body = {"id": SKILL_ID, "name": SKILL_NAME, "description": description,
             "data": {"files": files}}
-    if public:
-        body["access_grants"] = PUBLIC_GRANT
     existing = api.get_or_none(f"/api/v1/skills/id/{SKILL_ID}")
     if existing:
         # File updates are an optimistic-concurrency write: the current version id is required.
@@ -337,9 +375,25 @@ def install_skill(api: Api, public: bool) -> None:
         if not version:
             raise SystemExit(f"skill {SKILL_ID} exists but has no version_id; refusing to overwrite it")
         body["expected_version_id"] = version
+        # Sharing merges via /access/update: 0.13.3's /update drops access_grants
+        # from the write (0.12.3 has the endpoint too, so one code path serves both).
         api.post(f"/api/v1/skills/id/{SKILL_ID}/update", body)
+        grants = grants_to_send(existing.get("access_grants"), public)
+        if grants is not None:
+            api.post(f"/api/v1/skills/id/{SKILL_ID}/access/update", {"access_grants": grants})
+        if existing.get("is_active", True) is False:
+            # The toggle route admits the owner, a write grant, or an admin with
+            # BYPASS_ADMIN_ACCESS_CONTROL (routers/skills.py:456): a plain admin is
+            # refused (403) here while the writes above already succeeded.
+            try:
+                api.post(f"/api/v1/skills/id/{SKILL_ID}/toggle", {})
+                print("  skill  enabled")
+            except ApiError:
+                print("  skill  not re-enabled (toggle refused)")
         print(f"  skill  updated  {SKILL_ID} ({len(files)} files)")
     else:
+        if public:
+            body["access_grants"] = PUBLIC_GRANT
         api.post("/api/v1/skills/create", body)
         print(f"  skill  created  {SKILL_ID} ({len(files)} files)")
 
@@ -360,7 +414,7 @@ def install_filter(api: Api) -> None:
 
     # Both toggles flip, so read the current state first: the install stays idempotent.
     state = api.get_or_none(f"/api/v1/functions/id/{FILTER_ID}", absent=(401, 404)) or {}
-    if not state.get("is_active"):
+    if state.get("is_active", True) is False:
         api.post(f"/api/v1/functions/id/{FILTER_ID}/toggle", {})
         print("  filter enabled")
     if not state.get("is_global"):

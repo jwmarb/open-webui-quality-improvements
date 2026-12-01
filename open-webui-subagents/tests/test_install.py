@@ -3,7 +3,8 @@
 
 The fake is an in-process adapter at the `api` seam every step function already
 takes: `FakeApi` keeps tools, functions, models and the subagent config in memory
-and answers like Open WebUI 0.12.3 does where it matters to the installer (401 for
+and answers like the Open WebUI host it is built for (0.13.3 by default, 0.12.3 on
+request) where it matters to the installer (401 for
 an unknown function or model, access grants replaced only when sent, toggles that
 flip). The step functions and `main()` are driven in-process against it; one thin
 subprocess smoke test covers the real CLI's argparse and exit codes. Every request
@@ -69,7 +70,7 @@ def grant(principal_type, principal_id, permission, resource="x"):
 
 
 class State:
-    def __init__(self):
+    def __init__(self, host: str = "0.13.3"):
         self.tools: dict[str, dict] = {}
         self.functions: dict[str, dict] = {}
         self.models: dict[str, dict] = {}
@@ -77,7 +78,9 @@ class State:
         self.served = ["qwen3.8-27b", "other-model"]
         self.calls: list[tuple[str, str, object]] = []
         self.base_urls: list[str] = []
+        self.host = host
 
+        self.tool_toggle_refused = False  # the host 403s the tool toggle (plain admin, not the owner)
     def writes(self):
         return [c for c in self.calls if c[0] != "GET"]
 
@@ -173,7 +176,7 @@ def make_handler(state: State):
                     fn.update({k: body[k] for k in ("name", "meta")}, content=stored(body["content"]))
                     return self._send(200, fn)
                 if action == "toggle":
-                    fn["is_active"] = not fn["is_active"]
+                    fn["is_active"] = not fn.get("is_active", True)
                     return self._send(200, fn)
                 if action == "toggle/global":
                     fn["is_global"] = not fn["is_global"]
@@ -196,9 +199,13 @@ def make_handler(state: State):
                 if not model:
                     return self._send(401, {"detail": "not found"})
                 model.update({k: copy.deepcopy(body[k]) for k in ("name", "meta", "params", "base_model_id")})
-                if body.get("access_grants") is not None:
-                    model["access_grants"] = [grant(g["principal_type"], g["principal_id"], g["permission"], body["id"])
-                                              for g in body["access_grants"]]
+                return self._send(200, model)
+            if path == "/api/v1/models/model/access/update":
+                model = s.models.get(body["id"])
+                if not model:
+                    return self._send(401, {"detail": "not found"})
+                model["access_grants"] = [grant(g["principal_type"], g["principal_id"], g["permission"], body["id"])
+                                          for g in body.get("access_grants") or []]
                 return self._send(200, model)
             if path == "/api/v1/models/model/delete":
                 if body["id"] not in s.models:
@@ -222,8 +229,9 @@ def make_handler(state: State):
 class FakeApi(inst.Api):
     """In-process adapter at the `api` seam: the installer's call surface, no sockets.
 
-    Answers like Open WebUI 0.12.3 where the installer cares, and records every
-    call so the tests can assert exact payloads.
+    Answers like the Open WebUI host it is built for (State.host, default 0.13.3: the tool and model
+    update drop access_grants from their writes, sharing goes to their access/update routes, tools
+    carry is_active with a toggle route), and records every call so the tests can assert exact payloads.
     """
 
     def __init__(self, state, base_url=FAKE_URL, token=None, ssl_context=None):
@@ -265,10 +273,13 @@ class FakeApi(inst.Api):
             return s.config
         # tools
         if path == "/api/v1/tools/create":
-            s.tools[body["id"]] = {**body, "content": stored(body["content"]), "user_id": "u1",
-                                   "access_grants": [grant(g["principal_type"], g["principal_id"], g["permission"])
-                                                     for g in body.get("access_grants") or []]}
-            return s.tools[body["id"]]
+            tool = {**body, "content": stored(body["content"]), "user_id": "u1",
+                    "access_grants": [grant(g["principal_type"], g["principal_id"], g["permission"])
+                                      for g in body.get("access_grants") or []]}
+            if s.host == "0.13.3":
+                tool["is_active"] = True
+            s.tools[body["id"]] = tool
+            return tool
         if path.startswith("/api/v1/tools/id/"):
             tid, _, action = path[len("/api/v1/tools/id/"):].partition("/")
             if tid not in s.tools:
@@ -278,9 +289,22 @@ class FakeApi(inst.Api):
             if action == "update":
                 tool = s.tools[tid]
                 tool.update({k: body[k] for k in ("name", "meta")}, content=stored(body["content"]))
-                if body.get("access_grants") is not None:
+                if s.host == "0.12.3" and body.get("access_grants") is not None:
                     tool["access_grants"] = [grant(g["principal_type"], g["principal_id"], g["permission"])
-                                             for g in body.get("access_grants")]
+                                              for g in body.get("access_grants")]
+                return tool
+            if action == "access/update":
+                tool = s.tools[tid]
+                tool["access_grants"] = [grant(g["principal_type"], g["principal_id"], g["permission"])
+                                         for g in body.get("access_grants") or []]
+                return tool
+            if action == "toggle":
+                if s.host != "0.13.3":
+                    raise inst.ApiError(404, method, path, "not found")
+                if s.tool_toggle_refused:
+                    raise inst.ApiError(403, method, path, "This user does not have access to this tool.")
+                tool = s.tools[tid]
+                tool["is_active"] = not tool.get("is_active", True)
                 return tool
             if action == "delete" and method == "DELETE":
                 del s.tools[tid]
@@ -301,7 +325,7 @@ class FakeApi(inst.Api):
                 fn.update({k: body[k] for k in ("name", "meta")}, content=stored(body["content"]))
                 return fn
             if action == "toggle":
-                fn["is_active"] = not fn["is_active"]
+                fn["is_active"] = not fn.get("is_active", True)
                 return fn
             if action == "toggle/global":
                 fn["is_global"] = not fn["is_global"]
@@ -324,9 +348,13 @@ class FakeApi(inst.Api):
             if not model:
                 raise inst.ApiError(401, method, path, "not found")
             model.update({k: copy.deepcopy(body[k]) for k in ("name", "meta", "params", "base_model_id")})
-            if body.get("access_grants") is not None:
-                model["access_grants"] = [grant(g["principal_type"], g["principal_id"], g["permission"], body["id"])
-                                          for g in body.get("access_grants")]
+            return model
+        if path == "/api/v1/models/model/access/update":
+            model = s.models.get(body["id"])
+            if not model:
+                raise inst.ApiError(401, method, path, "not found")
+            model["access_grants"] = [grant(g["principal_type"], g["principal_id"], g["permission"], body["id"])
+                                      for g in body.get("access_grants") or []]
             return model
         if path == "/api/v1/models/model/delete":
             if body["id"] not in s.models:
@@ -337,9 +365,9 @@ class FakeApi(inst.Api):
 
 
 @contextlib.contextmanager
-def fake_api():
+def fake_api(host: str = "0.13.3"):
     """Drive the step functions and main() in-process: install.Api becomes a FakeApi."""
-    state = State()
+    state = State(host=host)
     real = inst.Api
     inst.Api = lambda base_url, token=None, ssl_context=None: FakeApi(state, base_url, token=token, ssl_context=ssl_context)
     try:
@@ -443,6 +471,8 @@ def test_agent_files() -> None:
     check(all("subagents" not in a["builtin_tools"] for a in PROMPTS.values()), "agents: the built-in delegate_task is off for every agent")
     check(inst.builtin_tools_map(["subagents", "time"]) == {c: c == "time" for c in inst.BUILTIN_CATEGORIES},
           "builtinTools: every category explicit; subagents forced off")
+    check(inst.builtin_tools_map([])["tools"] is False,
+          "builtinTools: the 0.13.3 create_tool category is off for child agents")
 
 
 def expected_model(name: str, base="qwen3.8-27b", fallbacks=(), public=True) -> dict:
@@ -566,6 +596,53 @@ def test_preserves_admin_edits(src) -> None:
         check(state.writes()[before:] == [], "base-model: rerun with the same flags is a no-op")
 
 
+def test_model_sharing_merge(src) -> None:
+    # An admin shared the model with a group by hand; a public install must add the public read
+    # grant through access/update without wiping that grant, and the re-run must converge.
+    with fake_api() as state:
+        state.models["subagent-worker"] = expected_model("worker", public=False)
+        state.models["subagent-worker"]["access_grants"] = [grant("group", "g2", "read", "subagent-worker")]
+        before = len(state.writes())
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        updates = [b for m, p, b in state.writes()[before:] if p == "/api/v1/models/model/update"]
+        access = [b for m, p, b in state.writes()[before:] if p == "/api/v1/models/model/access/update"]
+        check(code == 0 and updates == [], "merge: only sharing changed -> no model/update", str(updates)[:200])
+        check(access == [{"id": "subagent-worker", "access_grants": [
+            {"principal_type": "group", "principal_id": "g2", "permission": "read"},
+            {"principal_type": "user", "principal_id": "*", "permission": "read"}]}],
+              "merge: access/update sends exactly the existing group grant plus the public read",
+              json.dumps(access)[:300])
+        stored = [(g["principal_type"], g["principal_id"], g["permission"])
+                  for g in state.models["subagent-worker"]["access_grants"]]
+        check(stored == [("group", "g2", "read"), ("user", "*", "read")],
+              "merge: the stored grants keep the group grant and gain the public read", str(stored))
+        before = len(state.writes())
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        check(code == 0 and state.writes()[before:] == [],
+              "merge: the converged model makes no writes on the re-run", str(state.writes()[before:])[:300])
+        flat = [" ".join(l.split()) for l in out.splitlines()]
+        check(any("subagent-worker" in l and "unchanged" in l for l in flat),
+              "merge: the converged model reports unchanged", out)
+
+
+def test_model_sharing_converges(src) -> None:
+    # A model that lost the public read grant: the installer puts it back through access/update
+    # (the 0.13.3 model/update ignores access_grants), and the next run converges to unchanged.
+    with fake_api() as state:
+        state.models["subagent-worker"] = expected_model("worker", public=False)
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        access = [b for m, p, b in state.writes() if p == "/api/v1/models/model/access/update"]
+        check(code == 0 and access == [{"id": "subagent-worker", "access_grants": [
+                                         {"principal_type": "user", "principal_id": "*", "permission": "read"}]}],
+              "converge: the missing public grant goes to access/update", json.dumps(access)[:300])
+        check(not any(p == "/api/v1/models/model/update" for m, p, _ in state.writes()),
+              "converge: a grant-only fix makes no model/update", out[:200])
+        before = len(state.writes())
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        check(code == 0 and state.writes()[before:] == [],
+              "converge: the re-run reports unchanged and writes nothing", str(state.writes()[before:])[:300])
+
+
 def test_partial_and_toggles(src) -> None:
     with fake_api() as state:
         # tool exists with stale content and no public grant; filter exists inactive but global
@@ -581,10 +658,13 @@ def test_partial_and_toggles(src) -> None:
         code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
         writes = state.writes()
         tool_update = next((b for _, p, b in writes if p == "/api/v1/tools/id/subagents/update"), None)
-        check(tool_update is not None and tool_update["access_grants"] == [
-            {"principal_type": "user", "principal_id": "*", "permission": "read"}]
+        check(tool_update is not None and "access_grants" not in tool_update
               and tool_update["meta"] == {"description": inst.TOOL_DESCRIPTION, "manifest": {"x": 1}},
-              "partial: stale tool updated, gains the public grant, keeps server meta", str(tool_update)[:300])
+              "partial: stale tool updated without access_grants in the update body, keeps server meta",
+              str(tool_update)[:300])
+        tool_access = next((b for _, p, b in writes if p == "/api/v1/tools/id/subagents/access/update"), None)
+        check(tool_access == {"access_grants": [{"principal_type": "user", "principal_id": "*", "permission": "read"}]},
+              "partial: the public grant goes to access/update", str(tool_access)[:300])
         toggles = [p for _, p, _ in writes if "/toggle" in p]
         check(toggles == ["/api/v1/functions/id/subagents_global/toggle"],
               "partial: only the inactive toggle flips (global left alone)", str(toggles))
@@ -597,6 +677,97 @@ def test_partial_and_toggles(src) -> None:
               "builtin: already off -> nothing posted")
         check("builtin unchanged" in " ".join(out.split()),
               "builtin: reported unchanged", out)
+
+
+def test_filter_missing_is_active_makes_no_toggle(src) -> None:
+    # A read-back whose JSON has NO is_active key must not be read as inactive:
+    # the toggle would flip a working filter off.
+    with fake_api() as state:
+        state.functions["subagents_global"] = {
+            "id": "subagents_global", "name": inst.FILTER_NAME,
+            "content": stored((src / "filter.py").read_text()), "type": "filter",
+            "meta": {"description": inst.FILTER_DESCRIPTION},
+            "is_global": True}
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        toggles = [p for _, p, _ in state.writes() if "/toggle" in p]
+        check(code == 0 and toggles == [],
+              "filter: a read-back with no is_active key posts no toggle", str(toggles))
+
+
+
+def test_tool_inactive_and_0123(src) -> None:
+    # 0.13.3: a settled install whose tool is found inactive gets exactly one toggle
+    with fake_api(host="0.13.3") as state:
+        run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        state.tools["subagents"]["is_active"] = False
+        before = len(state.writes())
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        tool_writes = [(m, p) for m, p, _ in state.writes()[before:] if p.startswith("/api/v1/tools/")]
+        check(code == 0 and tool_writes == [("POST", "/api/v1/tools/id/subagents/toggle")],
+              "0.13.3: the inactive tool is re-enabled with exactly one toggle", str(tool_writes))
+        check(state.tools["subagents"]["is_active"] is True, "0.13.3: the toggle flipped is_active on")
+        before = len(state.writes())
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        check(code == 0 and state.writes()[before:] == [],
+              "0.13.3: the rerun after re-enabling makes no writes", str(state.writes()[before:])[:300])
+
+    # 0.12.3: tools have no is_active, so neither a fresh install nor a rerun touches the toggle
+    with fake_api(host="0.12.3") as state:
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        check(code == 0 and not any("/toggle" in p and p.startswith("/api/v1/tools/")
+                                    for _, p, _ in state.writes()),
+              "0.12.3: a fresh install makes no tool toggle", out[:200])
+        before = len(state.writes())
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        check(code == 0 and state.writes()[before:] == [], "0.12.3: the rerun makes no writes",
+              str(state.writes()[before:])[:300])
+
+
+def test_tool_toggle_refused(src) -> None:
+    # A plain admin writes the content and the grants, but the host refuses the toggle
+    # (BYPASS_ADMIN_ACCESS_CONTROL off, tool owned by another account): the installer
+    # must not die, it reports the writes it made and notes that the re-enable was refused.
+    with fake_api() as state:
+        run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        tool = state.tools["subagents"]
+        tool["content"] = "stale"              # forces /update
+        tool["access_grants"] = []              # forces /access/update
+        tool["is_active"] = False               # forces /toggle
+        state.tool_toggle_refused = True
+        before = len(state.writes())
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        writes = state.writes()[before:]
+        check(code == 0, "toggle-refused: a refused toggle does not kill the install", out[:300])
+        check([p for _, p, _ in writes] ==
+              ["/api/v1/tools/id/subagents/update",
+               "/api/v1/tools/id/subagents/access/update",
+               "/api/v1/tools/id/subagents/toggle"],
+              "toggle-refused: update and access/update were posted, then the toggle attempted",
+              str(writes)[:300])
+        check(next(b for _, p, b in writes if p == "/api/v1/tools/id/subagents/update") ==
+              {"id": "subagents", "name": inst.TOOL_NAME, "content": (src / "tool.py").read_text(),
+               "meta": {"description": inst.TOOL_DESCRIPTION}},
+              "toggle-refused: the update body is what the installer normally posts", json.dumps(writes)[:300])
+        check(next(b for _, p, b in writes if p == "/api/v1/tools/id/subagents/access/update") ==
+              {"access_grants": [{"principal_type": "user", "principal_id": "*", "permission": "read"}]},
+              "toggle-refused: the public grant still went to access/update", json.dumps(writes)[:300])
+        check(any("updated" in l and "not re-enabled (toggle refused, HTTP 403)" in l
+                  for l in out.splitlines()),
+              "toggle-refused: the note says the re-enable was refused", out)
+        check(tool["content"] == stored((src / "tool.py").read_text())
+              and tool["access_grants"] == [grant("user", "*", "read")]
+              and tool["is_active"] is False,
+              "toggle-refused: content and grant written, the tool is still inactive", str(tool)[:200])
+
+        # Convergence: a rerun re-attempts only the toggle (still refused, still noted)
+        before = len(state.writes())
+        code, out = run(FAKE_URL, "--token", ADMIN_JWT, source_dir=src)
+        writes = state.writes()[before:]
+        check(code == 0 and [p for _, p, _ in writes] == ["/api/v1/tools/id/subagents/toggle"],
+              "toggle-refused: the rerun re-attempts only the toggle (everything else converged)",
+              str(writes)[:300])
+        check(any("not re-enabled (toggle refused, HTTP 403)" in l for l in out.splitlines()),
+              "toggle-refused: the rerun reports the refusal again", out)
 
 
 def test_keep_builtin_private_scopes(src) -> None:
@@ -809,7 +980,12 @@ def main() -> int:
         test_agent_files()
         test_fresh_install(src)
         test_preserves_admin_edits(src)
+        test_model_sharing_merge(src)
+        test_model_sharing_converges(src)
         test_partial_and_toggles(src)
+        test_filter_missing_is_active_makes_no_toggle(src)
+        test_tool_inactive_and_0123(src)
+        test_tool_toggle_refused(src)
         test_keep_builtin_private_scopes(src)
         test_missing_tool(src)
         test_uninstall(src)

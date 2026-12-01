@@ -414,10 +414,10 @@ def _plain_grants(grants) -> list[dict]:
 
 
 def grants_to_send(existing, public: bool) -> list[dict] | None:
-    """The `access_grants` field for an update, or None to leave sharing alone.
+    """The grants to POST to `/access/update`, or None to leave sharing alone.
 
-    Both endpoints replace every grant when the field is sent, so send the
-    existing grants plus the public read grant, and only when it is missing.
+    `/access/update` replaces every grant, so the installer sends the existing
+    grants plus the public read grant, and only when that grant is missing.
     A --private run never strips sharing an admin set up.
     """
     if not public:
@@ -444,18 +444,41 @@ def upsert_tool(api: Api, ids: Ids, content: str, public: bool) -> str:
         return "created"
 
     # Every user's request carries the tool id, so every user needs read access.
-    grants = grants_to_send(existing.get("access_grants"), public)
     meta = dict(existing.get("meta") or {})
-    if (same_content(existing.get("content"), content) and existing.get("name") == TOOL_NAME
-            and meta.get("description") == TOOL_DESCRIPTION and grants is None):
+    content_same = (same_content(existing.get("content"), content)
+                    and existing.get("name") == TOOL_NAME
+                    and meta.get("description") == TOOL_DESCRIPTION)
+    grants = grants_to_send(existing.get("access_grants"), public)
+    # 0.12.3 tools have no `is_active` key: missing means active.
+    inactive = existing.get("is_active", True) is False
+    if content_same and grants is None and not inactive:
         report("tool", "unchanged", ids.tool)
         return "unchanged"
-    meta["description"] = TOOL_DESCRIPTION
-    form = {"id": ids.tool, "name": TOOL_NAME, "content": content, "meta": meta}
+    # 0.13.3's /update no longer writes access_grants (routers/tools.py:634), so
+    # sharing moves to /access/update, which 0.12.3 has too. Each write, only
+    # when needed, in this order.
+    done = []
+    if not content_same:
+        meta["description"] = TOOL_DESCRIPTION
+        api.post(f"/api/v1/tools/id/{ids.tool}/update",
+                 {"id": ids.tool, "name": TOOL_NAME, "content": content, "meta": meta})
     if grants is not None:
-        form["access_grants"] = grants
-    api.post(f"/api/v1/tools/id/{ids.tool}/update", form)
-    report("tool", "updated", ids.tool, f"({len(content)} bytes)")
+        api.post(f"/api/v1/tools/id/{ids.tool}/access/update", {"access_grants": grants})
+        done.append("shared")
+    if inactive:
+        # The toggle route admits the owner, a write grant, or an admin with
+        # BYPASS_ADMIN_ACCESS_CONTROL (routers/tools.py:377): a plain admin is
+        # refused (403) here while the /update and /access/update posts above
+        # already succeeded. Report the refusal instead of aborting a
+        # half-applied install.
+        try:
+            api.post(f"/api/v1/tools/id/{ids.tool}/toggle", {})
+            done.append("enabled")
+        except ApiError:
+            done.append("not re-enabled (toggle refused)")
+    if not content_same:
+        done.insert(0, f"{len(content)} bytes")
+    report("tool", "updated", ids.tool, f"({', '.join(done)})" if done else "")
     return "updated"
 
 
@@ -491,7 +514,7 @@ def upsert_function(api: Api, source: str, func_id: str, name: str, description:
     # Both toggles flip, so read the current state first: the install stays idempotent.
     current = api.get_or_none(path, absent=(401, 404)) or {}
     toggled = []
-    if not current.get("is_active"):
+    if current.get("is_active", True) is False:
         api.post(f"{path}/toggle", {})
         toggled.append("enabled")
     if make_global and not current.get("is_global"):

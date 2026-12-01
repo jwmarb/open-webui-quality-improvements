@@ -10,23 +10,40 @@ Proves end to end, through the HTTP API only (what a browser does):
   6. the panel embed was attached to the spawning message.
 
   python tests/live_smoke.py --base-url http://localhost:3112 --email admin@example.com --password sub-admin
+  python tests/live_smoke.py --base-url https://chat.example --token "$OPENWEBUI_TOKEN"   # OIDC-only instances
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.error
 import urllib.request
 from uuid import uuid4
 
-PASSED, FAILED = [], []
+PASSED, FAILED, SKIPPED = [], [], []
 
 
 def check(name, cond, detail=""):
     (PASSED if cond else FAILED).append(name)
     print(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f" — {detail}" if detail and not cond else ""), flush=True)
+
+
+def skip(name, why):
+    SKIPPED.append(name)
+    print(f"[SKIP] {name} — {why}", flush=True)
+
+
+class ApiError(RuntimeError):
+    """An HTTP error from the host, with the numeric status attached. Checks must compare
+    `exc.status`, never the message text: the message embeds the chat UUID, so a 500 whose id
+    happened to contain "401" used to read as a clean ACL denial when checked as a substring."""
+
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
 
 
 class Api:
@@ -43,11 +60,63 @@ class Api:
                 raw = r.read()
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as e:
-            raise RuntimeError(f"{method} {path} -> {e.code} {e.read()[:300]!r}") from None
+            raise ApiError(f"{method} {path} -> {e.code} {e.read()[:300]!r}", e.code) from None
 
     def signin(self, email, password):
         self.token = self.call("POST", "/api/v1/auths/signin", {"email": email, "password": password})["token"]
         return self
+
+
+def add_auth_args(ap):
+    """Bearer token (OIDC-only instances have no password sign-in) or email+password; plus a second user."""
+    ap.add_argument("--token", default=None,
+                    help="API key / JWT; skips sign-in (env OPENWEBUI_TOKEN or OPEN_WEBUI_JWT, "
+                         "used only when neither --email nor --password was given)")
+    ap.add_argument("--email", default=None, help="password sign-in (default admin@example.com when no token)")
+    ap.add_argument("--password", default=None, help="password sign-in (default sub-admin when no token)")
+    ap.add_argument("--other-email", default=None, help="second user for the cross-user check")
+    ap.add_argument("--other-password", default=None)
+    ap.add_argument("--other-token", default=None, help="second user's token for the cross-user check")
+
+
+def connect(a) -> Api:
+    # CLI flags > environment: an exported token must not override an explicit --email/--password,
+    # so the env token only fills in for a run with no credential flag. Resolved here, not in main(),
+    # because live_steering.py shares these args and calls connect() directly.
+    if a.token is None and not (a.email or a.password):
+        a.token = os.environ.get("OPENWEBUI_TOKEN") or os.environ.get("OPEN_WEBUI_JWT")
+    if a.token:
+        return Api(a.base_url, a.token)
+    return Api(a.base_url).signin(a.email or "admin@example.com", a.password or "sub-admin")
+
+
+def other_api(a) -> Api | None:
+    if (a.other_email is None) != (a.other_password is None):
+        raise SystemExit(
+            "\n--other-email and --other-password must be given together (or use --other-token "
+            "for the second user); one of the two alone would be a silent misfire.")
+    if a.other_token:
+        return Api(a.base_url, a.other_token)
+    if a.other_email:
+        return Api(a.base_url).signin(a.other_email, a.other_password)
+    if not a.token:  # local dev server, password mode
+        return Api(a.base_url).signin("bob@example.com", "sub-bob")
+    return None
+
+def validate_other_args(a):
+    """Fail fast on a malformed --other-* combination, right after parse_args(): this used to
+    fire inside other_api(), i.e. after the first delegation and the child run had already
+    started, so a one-flag typo burned minutes of model time before dying mid-suite with no
+    summary."""
+    if (a.other_email is None) != (a.other_password is None):
+        raise SystemExit(
+            "\n--other-email and --other-password must be given together (or use --other-token "
+            "for the second user); one of the two alone would be a silent misfire.")
+
+
+def whoami(api) -> dict:
+    """GET /api/v1/auths/: the account behind this client's credential."""
+    return api.call("GET", "/api/v1/auths/") or {}
 
 
 def send(api, model, prompt, chat_id=None):
@@ -108,17 +177,20 @@ def run_index(api, chat_id):
     return (api.call("GET", f"/api/v1/chats/{chat_id}").get("meta") or {}).get("subagent_runs") or {}
 
 
+def child_chat(entry):
+    """Child chat id of a meta.subagent_runs entry: the old bare-string form or the new record form."""
+    return entry["chat"] if isinstance(entry, dict) else entry
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://localhost:3112")
-    ap.add_argument("--email", default="admin@example.com")
-    ap.add_argument("--password", default="sub-admin")
-    ap.add_argument("--other-email", default="bob@example.com")
-    ap.add_argument("--other-password", default="sub-bob")
+    add_auth_args(ap)
     ap.add_argument("--model", default="qwen3.8-27b")
     ap.add_argument("--timeout", type=int, default=420)
     a = ap.parse_args()
-    api = Api(a.base_url).signin(a.email, a.password)
+    validate_other_args(a)
+    api = connect(a)
 
     print("== single delegation")
     cid, am = send(api, a.model, "Use the subagent tool to delegate this to the researcher agent: "
@@ -126,7 +198,8 @@ def main():
                    "do not answer it yourself and do not call subagent_tasks.")
     print("parent chat:", cid)
     idx = wait(lambda: run_index(api, cid), a.timeout, "a run indexed on the parent")
-    run_id, child = next(iter(idx.items()))
+    run_id, entry = next(iter(idx.items()))
+    child = child_chat(entry)
     check("delegation: run indexed on the parent", run_id.startswith("sub-") and child, idx)
     first = wait(lambda: (m := messages(api, cid)[am]).get("done") and m, a.timeout, "parent turn 1")
     tool_out = json.dumps(first.get("output") or [])
@@ -136,11 +209,66 @@ def main():
 
     c = api.call("GET", f"/api/v1/chats/{child}")
     check("child: internal chat owned by the user", (c.get("meta") or {}).get("internal") is True)
+    # Resolve the second client first: a failed second-user sign-in is a clean FAIL here, not a
+    # traceback — other_api's sign-in used to run after the delegation had already started, so a
+    # bad --other-password burned minutes of model time before dying with no summary.
+    other_signin_failed = False
     try:
-        Api(a.base_url).signin(a.other_email, a.other_password).call("GET", f"/api/v1/chats/{child}")
-        check("child: another user cannot open it", False)
-    except RuntimeError as e:
-        check("child: another user cannot open it", "401" in str(e) or "403" in str(e) or "404" in str(e), str(e))
+        other = other_api(a)
+    except ApiError as e:
+        other_signin_failed = True
+        other = None
+        check("child: another user cannot open it", False,
+              f"second user could not sign in: {e}; check --other-email / --other-password (or --other-token)")
+    if other is None:
+        if not other_signin_failed:
+            skip("child: another user cannot open it", "no second credential (--other-token or --other-email/--other-password)")
+    else:
+        # Identity first, so the probe cannot pass green on a credential that never authenticated.
+        # GET /api/v1/auths/ needs a human session, so an API-key --other-token answers 403 "A
+        # human session is required" (a dead token 401s): for those, the second client's identity
+        # cannot be resolved and the ACL probe alone decides — which is then stated plainly, so a
+        # green run is honest about what it actually proved.
+        theirs = None
+        decided = False
+        try:
+            theirs = whoami(other)
+        except ApiError as e:
+            if e.status in (401, 403):
+                pass  # no human session for an API-key credential — fall back to the ACL probe alone
+            else:
+                check("child: another user cannot open it", False,
+                      f"second client did not authenticate (GET /api/v1/auths/): {e}; "
+                      "check --other-token / --other-email / --other-password")
+                decided = True
+        if not decided and theirs is not None:
+            try:
+                mine = whoami(api)
+            except RuntimeError:
+                mine = {}  # the primary's credential has no /auths/ answer (an API key); id comparison skipped
+            if mine.get("id") and mine["id"] == theirs.get("id"):
+                check("child: another user cannot open it", False,
+                      f"same account: the second credential is {theirs.get('email') or theirs.get('id')!r}, "
+                      "the same user as the primary; pass --other-email/--other-password for a different user")
+                decided = True
+        if not decided:
+            try:
+                other.call("GET", f"/api/v1/chats/{child}")
+                check("child: another user cannot open it", False, "the second user opened the child chat")
+            except ApiError as e:
+                if theirs is None and e.status == 401:
+                    skip("child: another user cannot open it",
+                         "the second client's identity could not be resolved (GET /api/v1/auths/ needs a "
+                         "human session), and the child-chat probe answered 401: that may be an invalid "
+                         "credential rather than a denied cross-user ACL — re-run with a second user that "
+                         "has a password or a JWT session")
+                else:
+                    check("child: another user cannot open it",
+                          e.status in ((401, 403, 404) if theirs is not None else (403, 404)),
+                          f"child-chat probe answered {e.status}: {e}")
+                    if theirs is None and e.status in (403, 404):
+                        print("  (second client's identity unresolved: this PASS proves the cross-user "
+                              "denial only, not who was denied)", flush=True)
 
     run = wait(lambda: (r := (api.call("GET", f"/api/v1/chats/{child}").get("meta") or {}).get("subagent_run")) and r["status"] != "running" and r,
                a.timeout, "child finished")
@@ -175,7 +303,8 @@ def main():
     # pi's rule: notices that land within the coalescing window share one briefing; a sibling that
     # finishes later gets its own (the first briefing names it under "Still running"). So: one briefing
     # per completion *cluster*, never one per run when they finish together, and every run briefed once.
-    runs = {r: (api.call("GET", f"/api/v1/chats/{c}").get("meta") or {}).get("subagent_run") for r, c in idx2.items()}
+    runs = {r: (api.call("GET", f"/api/v1/chats/{child_chat(c)}").get("meta") or {}).get("subagent_run")
+            for r, c in idx2.items()}
     gap = abs(runs[list(runs)[0]]["finished_at"] - runs[list(runs)[1]]["finished_at"])
     expect = 1 if gap < 1.0 else 2
     check(f"fan-out: {expect} briefing(s) for finishes {gap:.1f}s apart", len(bs2) == expect, [b["content"][:120] for b in bs2])
@@ -191,7 +320,7 @@ def main():
     out = json.dumps(m.get("output") or [])
     check("tasks: list shows both runs from the parent chat", all(r in out for r in idx2), out[:300])
 
-    print(f"\n{len(PASSED)}/{len(PASSED) + len(FAILED)} checks passed")
+    print(f"\n{len(PASSED)}/{len(PASSED) + len(FAILED)} checks passed" + (f", {len(SKIPPED)} skipped" if SKIPPED else ""))
     print("chats:", cid, cid2)
     return 1 if FAILED else 0
 

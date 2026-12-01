@@ -330,7 +330,7 @@ def upsert_filter(api: Api, source: str) -> str:
     # Ensure active and global.
     current = api.get_or_none(path, absent=(401, 404)) or {}
     toggled = []
-    if not current.get("is_active"):
+    if current.get("is_active", True) is False:
         api.post(f"{path}/toggle", {})
         toggled.append("enabled")
     if not current.get("is_global"):
@@ -602,7 +602,7 @@ def filter_state(api: Api, source: str) -> str:
         return "would be created"
     same = (same_content(existing.get("content"), source) and existing.get("name") == FILTER_NAME
             and (existing.get("meta") or {}).get("description") == FILTER_DESCRIPTION
-            and existing.get("is_active") and existing.get("is_global"))
+            and existing.get("is_active", True) is not False and existing.get("is_global"))
     return "unchanged" if same else "would be updated"
 
 
