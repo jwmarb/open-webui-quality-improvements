@@ -32,7 +32,7 @@ Out of the box, an Open WebUI model answers in markdown, does all the work in on
 
 ### Prerequisites 📦
 
-- A running [Open WebUI](https://github.com/open-webui/open-webui) instance. Subagents, Blackhole and Thinking Slider target **0.12.3**, because they use Open WebUI's internals (Thinking Slider needs its Model controls).
+- A running [Open WebUI](https://github.com/open-webui/open-webui) instance. Subagents, Blackhole and Thinking Slider require **>= 0.12.3** (verified on 0.12.3 and 0.13.3), because they use Open WebUI's internals (Thinking Slider needs its Model controls).
 - An **admin** credential for that instance: email and password, a JWT, or an API key (`sk-...`).
 - [Python](https://www.python.org/) 3 on the machine you install from. The installers use only the standard library, so there's nothing to `pip install`, on your machine or on the server.
 - [Git](https://git-scm.com/) to clone this repository.
@@ -132,18 +132,82 @@ This creates the global `thinking_slider_filter` function and adds a **Thinking*
 
 ### Uninstall
 
+One script removes any of the four. It detects what is installed on the instance, lets you
+pick which extensions to remove, and asks whether to keep the configuration they created:
+
+```sh
+python uninstall.py --base-url https://chat.example.com --email admin@example.com
+```
+
+It prints every extension it found (marked *(partial)* for a half-finished install), lists
+the instance's **other** tools, functions and skills as untouched, then asks:
+
+```
+Select the extensions to uninstall:
+  1) Inline Visualizer — 1 function, 1 tool, 1 skill
+  2) Subagents — 1 function, 1 tool, 4 agent models
+  3) Blackhole — 3 functions, 1 tool
+  4) Thinking Slider — 1 function, per-model sliders
+
+Numbers (1,3 or 2-3), a=all, n=none, q=quit: 2
+
+Configuration these extensions created, which an uninstall can leave in place:
+  model subagent-healthcheck
+  model subagent-researcher
+  model subagent-reviewer
+  model subagent-worker
+Nothing runs without its tool or filter, so keeping them is safe and makes a later
+reinstall pick up where you left off.
+Keep this configuration? [Y/n]:
+```
+
+**Preserving configuration.** A runtime object (the tool, the filters/actions/events, and
+the Thinking Slider's per-model slider) is always removed — that is what stops the extension
+running. The editable content the installers create (the `visualize` skill and the four
+`subagent-*` agent models) is **kept** by default, so a later reinstall updates it instead
+of replacing your edits. `--remove-config` deletes it too.
+
+**Your settings are backed up either way.** Valves live inside a function or tool and cannot
+survive a delete, so every removed object — with its Valves, its source, the skill's files,
+the agent models and each slider definition — is written to a JSON file first:
+
+```sh
+python uninstall.py …            # writes owui-uninstall-backup-<timestamp>.json
+python uninstall.py … --restore owui-uninstall-backup-20261119-154321.json
+```
+
+Non-interactive and scripted use, plus every flag and the backup format, are documented in
+[`docs/UNINSTALL.md`](docs/UNINSTALL.md):
+
+```sh
+python uninstall.py … --list                          # detect only, change nothing
+python uninstall.py … --select 1,3 --yes              # numbers, ranges or names
+python uninstall.py … --all --remove-config --yes
+python uninstall.py … --dry-run                       # print the plan, delete nothing
+```
+
+Each extension's own installer still has an `--uninstall` for removing it alone — the
+three that do; the Inline Visualizer is removed by the collection script, since its
+installer never grew one. That script is the one that sees all four at once.
+
 ```sh
 python open-webui-subagents/install.py --uninstall --base-url https://chat.example.com --email admin@example.com
 python open-webui-blackhole/install.py --uninstall --base-url https://chat.example.com --email admin@example.com
 python open-webui-thinking-slider/install.py --uninstall --base-url https://chat.example.com --email admin@example.com
 ```
 
-For the visualizer, delete the tool, skill and filter under *Workspace* and *Admin → Functions*. The [visualizer README](open-webui-inline-visualizer/README.md) covers its options in full.
+For the visualizer on its own, its installer has no `--uninstall`: use the collection script
+above, or delete the tool, skill and filter under *Workspace* and *Admin → Functions*. The
+[visualizer README](open-webui-inline-visualizer/README.md) covers its options in full.
 
 ## Repository Layout 🗂️
 
 ```
 open-webui-quality-improvements/
+├── uninstall.py                    # detects and removes any of the four from a live instance
+├── tests/test_uninstall.py         # its offline suite (in-process fake Open WebUI)
+├── docs/UNINSTALL.md               # uninstaller guide: flags, backup format, per-extension notes
+├── docs/superpowers/               # agent-authored plan + spec for a model-autoconfig skill (not yet implemented)
 ├── open-webui-inline-visualizer/   # tool.py, filter.py, skills/visualize/, install.py, tests/
 ├── open-webui-subagents/           # tool.py, filter.py, agents/*.md, install.py, tests/
 ├── open-webui-blackhole/           # filter.py, tool.py, action.py, event.py, open_webui_blackhole/, install.py, tests/
@@ -157,6 +221,12 @@ Each folder is self-contained (own tests, installer, license). Every project has
 (cd open-webui-subagents && ./run_tests.sh)
 (cd open-webui-blackhole && ./run_tests.sh)
 (cd open-webui-thinking-slider && ./run_tests.sh)
+```
+
+The collection uninstaller has its own offline suite (an in-process fake Open WebUI, no server):
+
+```sh
+python tests/test_uninstall.py
 ```
 
 ## License 📜

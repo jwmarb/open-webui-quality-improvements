@@ -1,0 +1,13 @@
+# Python bytecode (the root uninstaller and its suite import install.py files, which
+# writes __pycache__ beside them).
+__pycache__/
+*.pyc
+
+# The root dev credential. Untracked since it holds an admin JWT — do not commit it.
+.env
+
+# The uninstaller's backup files: they hold decrypted valves, which can carry provider API keys.
+owui-uninstall-backup-*.json
+
+# Untracked scratch output (see AGENTS.md).
+.firecrawl/
