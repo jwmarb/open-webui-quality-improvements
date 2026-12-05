@@ -1,0 +1,8 @@
+# Secrets and local environment — never commit
+.env
+
+# Scraped research artifacts (firecrawl output, vendored source dumps)
+.firecrawl/
+
+# Scratch scripts
+apply_gate_edit_1.py
