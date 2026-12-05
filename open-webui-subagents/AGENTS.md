@@ -47,5 +47,5 @@ Port of pi's herdr-backed subagent system (docs/DESIGN.md:3-6) that replaces Ope
 - `--id-prefix` is for installer tests only; a prefixed install cannot run agents (install.py:704-706).
 - `tests/live_restart.py` hard-codes `http://localhost:3112` and `admin@example.com`/`sub-admin` and ignores `OPENWEBUI_URL`. docs/PLAN.md still says port 3111.
 - `tests/test_integration.py` is planned (docs/PLAN.md:170, :232) but does not exist — do not cite it. docs/PROGRESS.md test counts (2026-10-19) predate the Nov refactor.
-- `.ref` is a tracked symlink to `../open-webui-inline-visualizer/.ref`, which does not exist; the `.ref/owui/...` paths in docs/CONTRACT.md:36 and DESIGN.md:6 are unavailable. CONTRACT.md:21 is a blank line that breaks its table.
+- `.ref` is a tracked symlink whose stored target `../open-webui-inline-visualizer/.ref` never resolved inside this repo; the visualizer folder has since moved to `deprecated/open-webui-inline-visualizer/`, so the target — and the `.ref/owui/...` paths in docs/CONTRACT.md:36 and DESIGN.md:6 — remain unavailable. CONTRACT.md:21 is a blank line that breaks its table.
 - `docs/dev-server.sh` hard-codes `/home/joseph/...` paths, `eagle.lan:8080`, and a literal `WEBUI_SECRET_KEY`.

@@ -2,6 +2,8 @@
 
 <p align="center"><em>Charts, diagrams and interactive explainers drawn straight into the conversation — the way Anthropic and OpenAI do it.</em></p>
 
+> ⚠️ **Deprecated.** Open WebUI now ships a native **Visualizations** built-in tool (since **v0.13.4**) that draws interactive charts, diagrams and explainers straight into the chat, so this extension is no longer developed. It remains here for existing installs; remove those with the collection uninstaller (`python uninstall.py` at the repository root). The native tool is off by default and is enabled per model (model editor → Builtin Tools → Visualizations).
+
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#what-the-model-gets">What the model gets</a> ·

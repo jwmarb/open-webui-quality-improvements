@@ -36,7 +36,7 @@ Build an installable Open WebUI 0.12.3 extension that replaces the built-in suba
    - Confirm that pending messages with the same `parentId` and model coalesce into one parent turn.
    - Confirm that the owner can fetch an internal child with `GET /api/v1/chats/<child_chat_id>`, that `/c/<child_chat_id>` opens it, and that another user cannot fetch it.
    - Confirm the exact workspace-model create/update/list/delete endpoints and payload keys for `meta`, `params`, `toolIds`, `skillIds`, `filterIds`, and system prompt.
-   - Confirm the exact Tool/Filter create/update/delete endpoints, global-filter metadata fields, and ID behavior used by `open-webui-inline-visualizer/install.py`.
+   - Confirm the exact Tool/Filter create/update/delete endpoints, global-filter metadata fields, and ID behavior used by `deprecated/open-webui-inline-visualizer/install.py`.
    - Confirm `POST /api/v1/configs/subagents` accepts the complete object returned by `GET /api/v1/configs/subagents` with only `ENABLE_SUBAGENTS` changed.
    - Confirm the chat transaction needed to update both `Chat.chat.history` and `ChatMessages`, including whether calling `Chats._chat_transaction` from dynamically loaded Tool code is safe under SQLite.
    - Confirm that `create_task(redis, coroutine, id=child_chat_id)` registers a task discoverable by `has_active_tasks` and stoppable by `stop_item_tasks`.

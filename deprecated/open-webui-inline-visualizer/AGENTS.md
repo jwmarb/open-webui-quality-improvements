@@ -1,5 +1,7 @@
 # open-webui-inline-visualizer — Inline Visualizer for Open WebUI: interactive charts, diagrams, and explainers drawn into the chat as sandboxed embed pages.
 
+This folder moved from the repository root to `deprecated/`: the extension is deprecated because Open WebUI now ships native inline visualizations (the Visualizations built-in tool, v0.13.4+). The rest of this file still describes this folder's contents.
+
 ## OVERVIEW
 Pure-Python extension with no frontend build: two tools (`show_widget` raw HTML/SVG, `show_chart` declarative library specs, both in tool.py), one global filter (filter.py) that merges the tool + the `visualize` skill into every chat request, one idempotent installer (install.py), and the model-facing workflow/design contract in `skills/visualize/`. Widgets are painted by Open WebUI itself, with no frontend patching: every render path exits through `_deliver` (tool.py:1321), which emits a message-level `{"type":"embeds"}` event (:1330) and falls back to `HTMLResponse` + `Content-Disposition: inline` (:1332) only when no emitter exists.
 

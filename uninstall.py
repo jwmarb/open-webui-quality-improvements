@@ -51,7 +51,7 @@ ROOT = pathlib.Path(__file__).resolve().parent
 
 #: Where each extension's own installer lives, relative to the collection root.
 EXTENSION_DIRS = {
-    "inline-visualizer": "open-webui-inline-visualizer",
+    "inline-visualizer": "deprecated/open-webui-inline-visualizer",
     "subagents": "open-webui-subagents",
     "blackhole": "open-webui-blackhole",
     "thinking-slider": "open-webui-thinking-slider",

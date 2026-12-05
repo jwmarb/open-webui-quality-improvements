@@ -11,7 +11,8 @@ of those ids is removed along with it, so read the plan before confirming.
 open-webui-quality-improvements/
 ├── uninstall.py              ← this script
 ├── tests/test_uninstall.py   ← its offline suite
-└── open-webui-{inline-visualizer,subagents,blackhole,thinking-slider}/
+├── open-webui-{subagents,blackhole,thinking-slider}/
+└── deprecated/open-webui-inline-visualizer/   ← deprecated, still detected and removable
 ```
 
 ## Requirements

@@ -2,7 +2,7 @@
 
 Replaces Open WebUI's built-in `delegate_task` (v0.12.3, `backend/open_webui/utils/subagents.py`) with a
 port of pi's `subagent-herdr` extension (`~/.pi/agent/extensions/subagent-herdr/`, read its `AGENTS.md`).
-Same packaging as the sibling `../open-webui-inline-visualizer` (tool.py + filter.py + install.py + tests,
+Same packaging as the sibling `../deprecated/open-webui-inline-visualizer` (tool.py + filter.py + install.py + tests,
 README, `docs/PROGRESS.md`, `run_tests.sh`). Reference source: `.ref/owui` (Open WebUI 0.12.3).
 
 ## User decisions (binding)

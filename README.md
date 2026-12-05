@@ -19,7 +19,7 @@ This repository collects self-contained improvements for [Open WebUI](https://gi
 
 | Improvement | What it adds | Docs |
 | --- | --- | --- |
-| 📊 **Inline Visualizer** | Charts, diagrams and interactive widgets drawn straight into the chat, checked in your browser before they're shown | [`open-webui-inline-visualizer/`](open-webui-inline-visualizer/README.md) |
+| 📊 **Inline Visualizer** | Charts, diagrams and interactive widgets drawn straight into the chat, checked in your browser before they're shown. **Deprecated** — superseded by Open WebUI's native Visualizations tool (v0.13.4+). | [`deprecated/open-webui-inline-visualizer/`](deprecated/open-webui-inline-visualizer/README.md) |
 | 🧵 **Subagents** | Specialised agents that run in the background, can be steered while they work, and wake your chat with their answers | [`open-webui-subagents/`](open-webui-subagents/README.md) |
 | 🕳️ **Blackhole** | Deterministic context compaction with observational memory — keeps long chats inside the model's context window without losing what was said | [`open-webui-blackhole/`](open-webui-blackhole/README.md) |
 | 🎚️ **Thinking Slider** | A Thinking slider in the chat toolbar for every model whose reasoning can be controlled (Claude, GPT-6, gpt-oss, DeepSeek, Qwen, MiMo, Gemma, …), translated into the knob each route honours (`reasoning_effort`, OpenRouter `reasoning`, `chat_template_kwargs.enable_thinking`) | [`open-webui-thinking-slider/`](open-webui-thinking-slider/README.md) |
@@ -58,7 +58,6 @@ Choose one:
 To avoid repeating flags, copy the folder's `.env.example` to `.env` and fill it in. Each installer reads it automatically, and `.env` is gitignored.
 
 ```sh
-cp open-webui-inline-visualizer/.env.example open-webui-inline-visualizer/.env
 cp open-webui-subagents/.env.example open-webui-subagents/.env
 cp open-webui-blackhole/.env.example open-webui-blackhole/.env
 # then edit OPENWEBUI_URL and OPENWEBUI_TOKEN (or EMAIL/PASSWORD) in each
@@ -66,19 +65,11 @@ cp open-webui-blackhole/.env.example open-webui-blackhole/.env
 
 Precedence is **command-line flags > environment variables > `.env`**.
 
-### 3. Install the Inline Visualizer 📊
+### About the Inline Visualizer 📊
 
-```sh
-cd open-webui-inline-visualizer
-python install.py --base-url https://chat.example.com --email admin@example.com
-cd ..
-```
+The Inline Visualizer extension is **deprecated**: Open WebUI ships native inline visualizations since **v0.13.4** (the Visualizations built-in tool, off by default and enabled per model under *Builtin Tools*), so it is no longer developed. Existing installs are documented in [`deprecated/open-webui-inline-visualizer/README.md`](deprecated/open-webui-inline-visualizer/README.md) and are removed with the root `uninstall.py`.
 
-This creates the `inline_visualizer` tool, the `visualize` skill and a global filter that gives both to every model. It also grants every user read access to them; add `--private` on a single-user instance. Running it again is safe.
-
-**Try it:** start a new chat with any model and ask *"Chart the population of the five largest US cities"* or *"Draw a diagram of how TCP's three-way handshake works."* A live, theme-aware visual should appear in the reply.
-
-### 4. Install Subagents 🧵
+### 3. Install Subagents 🧵
 
 ```sh
 cd open-webui-subagents
@@ -94,7 +85,7 @@ Optional: turn on **Settings → Interface → iframe Sandbox Allow Same Origin*
 
 **Try it:** ask *"Use the researcher to find out what changed in Python 3.13, then summarise."* Your model delegates the task and ends its turn, and a panel shows the run. When the researcher finishes, your chat wakes up with the answer.
 
-### 5. Install Blackhole 🕳️
+### 4. Install Blackhole 🕳️
 
 ```sh
 cd open-webui-blackhole
@@ -107,7 +98,7 @@ This creates the `blackhole_filter`, `blackhole_action` and `blackhole_event` fu
 
 **Try it:** start a long chat with any model (Blackhole is always on), then click **Compact now** in the message actions. The reply is still coherent, and *Memory view* shows the observational ledger. `blackhole_recall` lets the model search the full raw history.
 
-### 6. Install Thinking Slider 🎚️
+### 5. Install Thinking Slider 🎚️
 
 ```sh
 cd open-webui-thinking-slider
@@ -198,7 +189,7 @@ python open-webui-thinking-slider/install.py --uninstall --base-url https://chat
 
 For the visualizer on its own, its installer has no `--uninstall`: use the collection script
 above, or delete the tool, skill and filter under *Workspace* and *Admin → Functions*. The
-[visualizer README](open-webui-inline-visualizer/README.md) covers its options in full.
+[visualizer README](deprecated/open-webui-inline-visualizer/README.md) covers its options in full.
 
 ## Repository Layout 🗂️
 
@@ -208,7 +199,8 @@ open-webui-quality-improvements/
 ├── tests/test_uninstall.py         # its offline suite (in-process fake Open WebUI)
 ├── docs/UNINSTALL.md               # uninstaller guide: flags, backup format, per-extension notes
 ├── docs/superpowers/               # agent-authored plan + spec for a model-autoconfig skill (not yet implemented)
-├── open-webui-inline-visualizer/   # tool.py, filter.py, skills/visualize/, install.py, tests/
+├── deprecated/                     # DEPRECATED — superseded by Open WebUI's native Visualizations tool (v0.13.4+)
+│   └── open-webui-inline-visualizer/
 ├── open-webui-subagents/           # tool.py, filter.py, agents/*.md, install.py, tests/
 ├── open-webui-blackhole/           # filter.py, tool.py, action.py, event.py, open_webui_blackhole/, install.py, tests/
 └── open-webui-thinking-slider/     # filter.py, install.py, docs/PROBE.md, tests/
@@ -217,7 +209,7 @@ open-webui-quality-improvements/
 Each folder is self-contained (own tests, installer, license). Every project has its own `run_tests.sh`:
 
 ```sh
-(cd open-webui-inline-visualizer && ./run_tests.sh)
+(cd deprecated/open-webui-inline-visualizer && ./run_tests.sh)  # deprecated extension
 (cd open-webui-subagents && ./run_tests.sh)
 (cd open-webui-blackhole && ./run_tests.sh)
 (cd open-webui-thinking-slider && ./run_tests.sh)
@@ -231,7 +223,7 @@ python tests/test_uninstall.py
 
 ## License 📜
 
-Each project is licensed under the MIT License - see [`open-webui-inline-visualizer/LICENSE`](open-webui-inline-visualizer/LICENSE), [`open-webui-subagents/LICENSE`](open-webui-subagents/LICENSE) [`open-webui-blackhole/LICENSE`](open-webui-blackhole/LICENSE) and [`open-webui-thinking-slider/LICENSE`](open-webui-thinking-slider/LICENSE) for details.
+Each project is licensed under the MIT License - see [`deprecated/open-webui-inline-visualizer/LICENSE`](deprecated/open-webui-inline-visualizer/LICENSE), [`open-webui-subagents/LICENSE`](open-webui-subagents/LICENSE) [`open-webui-blackhole/LICENSE`](open-webui-blackhole/LICENSE) and [`open-webui-thinking-slider/LICENSE`](open-webui-thinking-slider/LICENSE) for details.
 
 ---
 
