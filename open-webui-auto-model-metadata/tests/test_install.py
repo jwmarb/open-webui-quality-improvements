@@ -78,8 +78,13 @@ class FakeApi:
                 skill = self.skills.get(skill_id)
                 if not skill:
                     return None
-                return [{"path": f["path"], "size": len(f.get("content", "").encode()),
-                         "encoding": f.get("encoding")} for f in skill.get("files", [])]
+                # The real API wraps the listing (measured on 0.13.5):
+                # {"version_id": ..., "files": [{path, size, encoding}, ...]}
+                return {"version_id": skill.get("version_id"),
+                        "files": [{"path": f["path"],
+                                   "size": len(f.get("content", "").encode()),
+                                   "encoding": f.get("encoding")}
+                                  for f in skill.get("files", [])]}
             return self.skills.get(skill_id)
         if path == "/api/v1/auths/":
             return {"email": "admin@test.com", "role": "admin"}
@@ -101,10 +106,10 @@ class FakeApi:
             return self.tools[tool_id]
         if path.startswith("/api/v1/tools/id/") and path.endswith("/valves/update"):
             tool_id = path.split("/api/v1/tools/id/")[1].split("/")[0]
-            new_valves = body.get("valves", {})
-            if tool_id not in self.valves:
-                self.valves[tool_id] = {}
-            self.valves[tool_id].update(new_valves)
+            # Real contract (0.12.3 == 0.13.5): the server builds
+            # Valves(**form_data) from TOP-LEVEL body keys, drops None values,
+            # and REPLACES the stored dict wholesale.
+            self.valves[tool_id] = {k: v for k, v in body.items() if v is not None}
             return self.valves[tool_id]
         if path.startswith("/api/v1/tools/id/") and path.endswith("/update"):
             tool_id = body["id"]
@@ -493,6 +498,30 @@ def test_valves_get_avatar_base_url():
     check(api.valves[inst.TOOL_ID]["avatar_base_url"] == "https://mirror.example.com/skill",
           "avatar_base_url not overwritten on re-install", "operator value should survive")
 
+
+
+def test_valves_post_is_flat_and_preserves_operator_keys():
+    """The real /valves/update endpoint builds Valves(**body) from top-level
+    keys and REPLACES the stored dict (verified in routers/tools.py, identical
+    on 0.12.3 and 0.13.5): install.py must POST the merged current+new set
+    flat — a {"valves": ...} wrapper is silently ignored, and a partial body
+    would wipe the operator's other valves."""
+    api = FakeApi()
+    content = inst.build_tool_content()
+    inst.upsert_tool(api, content, public=True, dry=False, valve_jwt=ADMIN_TOKEN)
+
+    # The operator adds a custom key and clears base_url
+    api.valves[inst.TOOL_ID]["custom_operator_key"] = "keep-me"
+    api.valves[inst.TOOL_ID]["base_url"] = ""
+
+    inst.upsert_tool(api, content, public=True, dry=False, valve_jwt=ADMIN_TOKEN)
+    stored = api.valves.get(inst.TOOL_ID, {})
+    check(stored.get("custom_operator_key") == "keep-me",
+          "operator keys survive the replace-semantics POST", f"got {stored}")
+    check(stored.get("base_url") == FAKE_URL,
+          "the cleared base_url is refilled", f"got {stored}")
+    check("valves" not in stored,
+          "the POST body is flat, not wrapped in {\"valves\": ...}", f"got {stored}")
 # ---------------------------------------------------------------------------
 # verify_avatar_urls (--verify-avatars): the HTTP layer is patched — no
 # network, no credentials.
@@ -638,6 +667,7 @@ def main():
     test_uninstall_dry_run()
     test_valves_not_overwritten()
     test_valves_get_avatar_base_url()
+    test_valves_post_is_flat_and_preserves_operator_keys()
     test_verify_avatar_urls_all_published()
     test_verify_avatar_urls_lists_misses()
     test_verify_avatar_urls_refuses_green_when_unreachable()

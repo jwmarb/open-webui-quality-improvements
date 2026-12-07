@@ -20,7 +20,7 @@ Target: Open WebUI 0.12.3 · stdlib-only shipped scripts · repo conventions per
 - Missing record → 401 (not 404). No create here; only update existing records.
 - Avatar validation (`utils/validate.py`): `data:image/{png,jpeg,gif,webp};base64,...` OK; SVG silently coerced to None with HTTP 200 → read-back verification mandatory.
 - List: `GET /api/v1/models/list?page=N` (30/page, paginated; profile_image_url stripped from list items; single GET returns it).
-- Tools: `POST /api/v1/tools/create` {id, name, content, meta:{description}, access_grants}; valves via `POST /api/v1/tools/id/{id}/valves/update` {valves:{...}}; update via `/update`; delete `/delete`. Tool id must be `isidentifier()` (lowercased server-side).
+- Tools: `POST /api/v1/tools/create` {id, name, content, meta:{description}, access_grants}; valves via `POST /api/v1/tools/id/{id}/valves/update` with the valve fields at the **top level** of the body — the server builds `Valves(**form_data)` and **REPLACES** the stored dict (a `{"valves": {...}}` wrapper is silently ignored; corrected 2026-12-06 after a live 0.13.5 deploy no-op'd with HTTP 200); update via `/update`; delete `/delete`. Tool id must be `isidentifier()` (lowercased server-side).
 - Skills: `POST /api/v1/skills/create` {id, name, description, files:[{path, content, encoding?}]}; update needs `expected_version_id` (read via `GET /api/v1/skills/id/{id}`); delete `/id/{id}/delete`. Binary files allowed as `encoding: "base64"` (MAX_FILE_BYTES 10MB, MAX_SKILL_BYTES 50MB, MAX_FILES 1000).
 
 ## Contracts between modules

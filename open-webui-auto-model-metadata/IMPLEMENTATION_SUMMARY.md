@@ -17,7 +17,7 @@ All components of the design spec have been implemented and tested.
    - Idempotent operations
    - Keys-only avatar allow-list; avatars served by URL
 
-2. **install.py** (794 lines)
+2. **install.py** (804 lines)
    - Registers skill and tool via Open WebUI API
    - Builds skill bundle from skill/ directory
    - Injects the avatar path list into the tool body
@@ -44,8 +44,8 @@ All components of the design spec have been implemented and tested.
    - 94 checks for pure functions in tool.py
    - Tests: ID normalization, provider splitting, folder normalization, avatar resolution, avatar URL building, form building, state matching, and the avatar probe/gate (404/410 fail closed, transport fails open, credential-less HEAD guard, probe budget, definitive-positive-only verdict cache, skip annotation on every non-failed payload)
 
-6. **tests/test_install.py** (663 lines)
-   - 463 checks for install.py against in-process FakeApi
+6. **tests/test_install.py** (693 lines)
+   - 466 checks for install.py against in-process FakeApi
    - Tests: avatar key collection, skill bundle building, tool content building (compile + literal_eval round-trip), upsert operations (including unchanged-bundle detection), uninstall, valve preservation, and verify_avatar_urls (--verify-avatars)
 
 7. **run_tests.sh** (55 lines)
@@ -53,7 +53,7 @@ All components of the design spec have been implemented and tested.
    - Checks py_compile and pyflakes
    - Auto-selects conda environment
 
-**Total: 557 checks, all passing** ✅
+**Total: 560 checks, all passing** ✅
 
 ### Documentation
 

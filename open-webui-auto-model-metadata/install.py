@@ -562,8 +562,15 @@ def _set_valves(api: Api, valve_jwt: str, created: bool) -> None:
         valves["avatar_base_url"] = AVATAR_BASE_URL_DEFAULT
     if not valves:
         return
+    # The endpoint builds Valves(**form_data) from TOP-LEVEL body keys and
+    # REPLACES the stored dict (identical on 0.12.3 and 0.13.5, verified in
+    # routers/tools.py): a {"valves": ...} wrapper is silently ignored (a
+    # no-op that still answers 200), and a partial body would wipe the
+    # operator's other valves. Send the merged current+new set, flat.
+    merged = {k: v for k, v in current.items() if v is not None}
+    merged.update(valves)
     try:
-        api.post(f"/api/v1/tools/id/{TOOL_ID}/valves/update", {"valves": valves})
+        api.post(f"/api/v1/tools/id/{TOOL_ID}/valves/update", merged)
     except ApiError as exc:
         print(f"  note:    could not set Valves ({exc.status}); set base_url / jwt / dry_run / "
               f"avatar_base_url in Admin Panel -> Tools -> {TOOL_ID}")
@@ -590,9 +597,12 @@ def upsert_skill(api: Api, files: list[dict], public: bool, dry: bool) -> str:
     body["expected_version_id"] = version
 
     # Unchanged check: compare file paths and sizes. The API's files endpoint
-    # returns summaries (path/size/encoding), so we can't do a byte-exact
-    # comparison, but comparing sizes will detect most content changes.
+    # returns summaries (path/size/encoding) wrapped in {"version_id", "files"}
+    # (measured on 0.13.5), so we can't do a byte-exact comparison, but
+    # comparing sizes will detect most content changes.
     stored = api.get_or_none(f"/api/v1/skills/id/{SKILL_ID}/files") or []
+    if isinstance(stored, dict):
+        stored = stored.get("files") or []
     if stored:
         # Build dicts of path -> size for comparison
         stored_map = {f.get("path"): f.get("size", 0) for f in stored}
