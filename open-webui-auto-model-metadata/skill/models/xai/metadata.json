@@ -1,0 +1,7 @@
+{
+  "grok-4.7-xhigh": {
+    "name": "xAI: Grok 4.7 (xHigh)",
+    "description": "Grok 4.7 is xAI's flagship model for coding, agentic tasks and knowledge work, succeeding Grok 4.6. The xHigh variant runs at a high reasoning effort over a 500k-token context with text, image and file input.",
+    "avatar": "./models/xai/default.png"
+  }
+}

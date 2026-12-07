@@ -1,0 +1,22 @@
+{
+  "lfm-7b": {
+    "name": "Liquid AI: LFM 7B",
+    "description": "LFM 7B is a mid-sized model from Liquid AI's LFM family, designed to balance capability against inference cost. It is intended for both edge deployment and hosted serving, rather than maximum-scale reasoning.",
+    "avatar": "./models/liquidai/default.png"
+  },
+  "lfm-3b": {
+    "name": "Liquid AI: LFM 3B",
+    "description": "LFM 3B is a small model in Liquid AI's LFM family, sized for edge devices and constrained memory. It trades capacity for low latency and a small deployment footprint.",
+    "avatar": "./models/liquidai/default.png"
+  },
+  "lfm-40b": {
+    "name": "Liquid AI: LFM 40B",
+    "description": "LFM 40B is a large-model entry in Liquid AI's LFM family, sized above the smaller LFM variants. It is intended for complex reasoning and long-form work rather than edge deployment.",
+    "avatar": "./models/liquidai/default.png"
+  },
+  "lfm3-1.7b": {
+    "name": "Liquid AI: LFM3-1.7B",
+    "description": "LFM3-1.7B is a 1.7B-parameter model from Liquid AI with a 262k-token context window. It is intended for agentic and tool-calling workloads.",
+    "avatar": "./models/liquidai/default.png"
+  }
+}

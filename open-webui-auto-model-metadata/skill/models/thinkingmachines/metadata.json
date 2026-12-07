@@ -1,0 +1,22 @@
+{
+  "default": {
+    "name": "Thinking Machines: Default Model",
+    "description": "Thinking Machines' default model entry, used when the instance addresses a model as `thinkingmachines/default`. It carries provider-level metadata only, so replace it with a specific model id when one is known.",
+    "avatar": "./models/thinkingmachines/default.png"
+  },
+  "inkling-2-small": {
+    "name": "Thinking Machines: Inkling 2 Small",
+    "description": "Inkling 2 Small is Thinking Machines' open-weight multimodal reasoning model, with 594B total and 17B active parameters. It is the first model in the second Inkling generation, over a 1M-token context window.",
+    "avatar": "./models/thinkingmachines/default.png"
+  },
+  "inkling-2-mini": {
+    "name": "Thinking Machines: Inkling 2 Mini",
+    "description": "Inkling 2 Mini is Thinking Machines' open-weight multimodal looped transformer, with 26.4B total and 3.4B active parameters. Its middle layers run three times with shared weights, and it supports a 1M-token context window.",
+    "avatar": "./models/thinkingmachines/default.png"
+  },
+  "inkling-xhigh": {
+    "name": "Thinking Machines: Inkling XHigh",
+    "description": "Inkling is Thinking Machines' open-weight multimodal mixture-of-experts model, with 975B total and 41B active parameters. The xHigh variant runs at a high reasoning effort over a 1M-token context accepting text, image and audio.",
+    "avatar": "./models/thinkingmachines/default.png"
+  }
+}

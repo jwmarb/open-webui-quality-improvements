@@ -1,0 +1,7 @@
+{
+  "nanbeige4.3-33b": {
+    "name": "Nanbeige: Nanbeige4.3-33B",
+    "description": "Nanbeige 4.3 33B is Nanbeige LLM Lab's 33B-parameter model, published through its Hugging Face organization. It offers a 524k-token context window, aimed at long-document and agentic tasks that would overflow a smaller window.",
+    "avatar": "./models/nanbeige/default.png"
+  }
+}

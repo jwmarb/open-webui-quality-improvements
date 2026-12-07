@@ -1,0 +1,27 @@
+{
+  "phi-4": {
+    "name": "Microsoft: Phi-4",
+    "description": "Phi-4 is Microsoft Research's 14B-parameter model, designed for complex reasoning in memory-constrained settings. It offers a 16k-token context window and is released under the MIT license for local deployment.",
+    "avatar": "./models/microsoft/default.png"
+  },
+  "phi-4-mini": {
+    "name": "Microsoft: Phi-4 Mini",
+    "description": "Phi-4 Mini is the compact member of Microsoft's Phi-4 family, intended for edge and low-memory deployment. It keeps a 128k-token context window while cutting parameter count and cost, and is released under the MIT license.",
+    "avatar": "./models/microsoft/default.png"
+  },
+  "phi-4-reasoning": {
+    "name": "Microsoft: Phi-4 Reasoning",
+    "description": "Phi-4 Reasoning is a Phi-4 variant tuned to show its reasoning steps before answering. It is built for math, science and multi-step problems within a 32k-token context window.",
+    "avatar": "./models/microsoft/default.png"
+  },
+  "phi-3.5-mini-instruct": {
+    "name": "Microsoft: Phi-3.5 Mini Instruct",
+    "description": "Phi-3.5 Mini Instruct is Microsoft's 3.8B-parameter small model, instruction-tuned for everyday assistant tasks. It supports a 128k-token context window, is small enough for local deployment, and is released under the MIT license.",
+    "avatar": "./models/microsoft/default.png"
+  },
+  "phi-4-multimodal": {
+    "name": "Microsoft: Phi-4 Multimodal",
+    "description": "Phi-4 Multimodal is Microsoft's multimodal Phi-4 variant, accepting text, image and audio input. It is tuned for low-latency multimodal interaction and is released under the MIT license.",
+    "avatar": "./models/microsoft/default.png"
+  }
+}

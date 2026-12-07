@@ -1,0 +1,7 @@
+{
+  "beam-1.0": {
+    "name": "Beam: Beam 1.0",
+    "description": "Beam 1.0 is Reflection's open-weight reasoning model for coding and long-horizon agentic workflows. It uses a sparse mixture-of-experts architecture with 501B total and 23B active parameters over a 1M-token context window.",
+    "avatar": "./models/beam/default.png"
+  }
+}

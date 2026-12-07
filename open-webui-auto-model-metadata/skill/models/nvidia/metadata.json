@@ -1,0 +1,32 @@
+{
+  "nemotron-4-340b": {
+    "name": "NVIDIA: Nemotron-4 340B",
+    "description": "Nemotron-4 340B is NVIDIA's large open-weight model, trained largely on synthetic data for research and enterprise use. It is a dense model with a 4k-token context window, released under the NVIDIA Open Model License.",
+    "avatar": "./models/nvidia/default.png"
+  },
+  "nemotron-4-15b": {
+    "name": "NVIDIA: Nemotron-4 15B",
+    "description": "Nemotron-4 15B is the mid-sized model in NVIDIA's Nemotron-4 family, released under the NVIDIA Open Model License. It shares the family's research orientation and 4k-token context window at a fraction of the 340B model's cost.",
+    "avatar": "./models/nvidia/default.png"
+  },
+  "mamba-8b": {
+    "name": "NVIDIA: Mamba 8B",
+    "description": "Mamba 8B is an 8B-parameter Mamba-2 model from NVIDIA, released as open weights. Its state-space design is intended to reduce attention cost on long sequences compared with a pure transformer.",
+    "avatar": "./models/nvidia/default.png"
+  },
+  "nemotron-3.5-super-vl": {
+    "name": "NVIDIA: Nemotron 3.5 Super VL",
+    "description": "Nemotron 3.5 Super VL is NVIDIA's open multimodal mixture-of-experts model, with 120B total and 12B active parameters. It accepts text, images, documents, GUI screenshots and video over a 1M-token context.",
+    "avatar": "./models/nvidia/default.png"
+  },
+  "nemotron-3-ultra-550b-a55b": {
+    "name": "NVIDIA: Nemotron 3 Ultra 550B A55B",
+    "description": "Nemotron 3 Ultra is NVIDIA's open frontier reasoning and orchestration model, with 550B total and 55B active parameters. It uses a hybrid Transformer-Mamba mixture-of-experts design over a 262k-token context window.",
+    "avatar": "./models/nvidia/default.png"
+  },
+  "nemotron-3.5-lightning": {
+    "name": "NVIDIA: Nemotron 3.5 Lightning",
+    "description": "Nemotron 3.5 Lightning is NVIDIA's open mixture-of-experts model with 30B total and 3B active parameters. It targets high-throughput agentic workloads over a 262k-token context window and is released as open weights.",
+    "avatar": "./models/nvidia/default.png"
+  }
+}

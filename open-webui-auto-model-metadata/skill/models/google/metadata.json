@@ -1,0 +1,62 @@
+{
+  "gemini-2.5-pro": {
+    "name": "Google: Gemini 2.5 Pro",
+    "description": "Gemini 2.5 Pro is Google's flagship reasoning model in the 2.5 generation, with a 1M-token context window. It accepts text, image, audio, video and file input and uses thinking to work through complex problems.",
+    "avatar": "./models/google/gemini.png"
+  },
+  "gemini-2.5-flash": {
+    "name": "Google: Gemini 2.5 Flash",
+    "description": "Gemini 2.5 Flash is the low-latency member of Google's Gemini 2.5 family, built for real-time and high-volume use. It keeps the 1M-token context window and multimodal input while trading some reasoning depth for speed.",
+    "avatar": "./models/google/gemini.png"
+  },
+  "gemini-2.0-flash": {
+    "name": "Google: Gemini 2.0 Flash",
+    "description": "Gemini 2.0 Flash is Google's fast multimodal model from the 2.0 generation. It accepts text, image, audio and video input with a 1M-token context window, and is intended for responsive assistants and agents.",
+    "avatar": "./models/google/gemini.png"
+  },
+  "gemini-2.0-flash-thinking": {
+    "name": "Google: Gemini 2.0 Flash Thinking",
+    "description": "Gemini 2.0 Flash Thinking is the reasoning variant of Gemini 2.0 Flash, exposing a thinking process before its answer. It keeps the 1M-token context window and multimodal input of the base Flash model.",
+    "avatar": "./models/google/gemini.png"
+  },
+  "gemma-3-27b-it": {
+    "name": "Google: Gemma 3 27B Instruct",
+    "description": "Gemma 3 27B Instruct is the largest model in Google's open-weight Gemma 3 family. It accepts text and image input, handles a 128k-token context in over 140 languages, and is released for local deployment.",
+    "avatar": "./models/google/default.png"
+  },
+  "gemma-3-12b-it": {
+    "name": "Google: Gemma 3 12B Instruct",
+    "description": "Gemma 3 12B Instruct is the mid-sized open-weight model in Google's Gemma 3 family. It accepts text and image input over a 128k-token context and is released as open weights for local deployment.",
+    "avatar": "./models/google/default.png"
+  },
+  "gemini-3.5-flash-lite": {
+    "name": "Google: Gemini 3.5 Flash-Lite",
+    "description": "Gemini 3.5 Flash-Lite is Google's high-efficiency model in the 3.5 generation, with upgraded agentic capabilities. It is intended for subagents and focused tasks inside multi-agent workflows, with a 1M-token context window.",
+    "avatar": "./models/google/gemini.png"
+  },
+  "gemini-4-neon-xhigh": {
+    "name": "Google: Gemini 4 Neon (xHigh)",
+    "description": "Gemini 4 Neon is the fast, mid-priced model of Google's Gemini 4 family, built for coding and agentic work. The xHigh variant runs at a high reasoning effort over a 1M-token multimodal context.",
+    "avatar": "./models/google/gemini.png"
+  },
+  "gemini-4-carbon-high": {
+    "name": "Google: Gemini 4 Carbon (High)",
+    "description": "Gemini 4 Carbon is a frontier Gemini 4 model for coding, agentic and complex reasoning work. It accepts text, image, audio, video and file input with a 1M-token context window, served at the High reasoning tier.",
+    "avatar": "./models/google/gemini.png"
+  },
+  "gemini-4-hydrogen-xhigh": {
+    "name": "Google: Gemini 4 Hydrogen (xHigh)",
+    "description": "Gemini 4 Hydrogen is the high-efficiency workhorse of Google's Gemini 4 family, built for high-throughput agentic and coding workloads. The xHigh variant raises reasoning effort while keeping the 1M-token multimodal context.",
+    "avatar": "./models/google/gemini.png"
+  },
+  "gemma-4-31b": {
+    "name": "Google: Gemma 4 31B",
+    "description": "Gemma 4 31B is Google DeepMind's open-weight 30.7B dense multimodal model. It accepts text and image input over a 256k-token context, with a configurable thinking mode and native function calling.",
+    "avatar": "./models/google/default.png"
+  },
+  "gemma-3-270m": {
+    "name": "Google: Gemma 3 270M",
+    "description": "Gemma 3 270M is the smallest model in Google's Gemma 3 family, with 270 million parameters and a 32k-token context window. It is intended for tight on-device budgets and narrow classification or extraction tasks.",
+    "avatar": "./models/google/default.png"
+  }
+}

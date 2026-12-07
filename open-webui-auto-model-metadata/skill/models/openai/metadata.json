@@ -1,0 +1,87 @@
+{
+  "o3": {
+    "name": "OpenAI: O3",
+    "description": "O3 is OpenAI's reasoning model for math, science, coding and visual reasoning, with a 200k-token context window. It accepts text and image input and allocates variable thinking time before answering.",
+    "avatar": "./models/openai/default.png"
+  },
+  "o4-mini": {
+    "name": "OpenAI: O4 Mini",
+    "description": "O4 Mini is OpenAI's smaller reasoning model, tuned for math, science and coding at lower latency than O3. It accepts text and image input over a 200k-token context window.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-4.1": {
+    "name": "OpenAI: GPT-4.1",
+    "description": "GPT-4.1 is OpenAI's flagship model of the 4.1 generation, optimized for instruction following and software engineering. It accepts text and image input over a 1M-token context window and is served only through OpenAI's API.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-4.1-mini": {
+    "name": "OpenAI: GPT-4.1 Mini",
+    "description": "GPT-4.1 Mini is the mid-sized model in OpenAI's 4.1 generation, roughly matching GPT-4o at lower latency and cost. It keeps the 1M-token context window and text-plus-image input, and is served only through OpenAI's API.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-4.1-nano": {
+    "name": "OpenAI: GPT-4.1 Nano",
+    "description": "GPT-4.1 Nano is the smallest and fastest model in OpenAI's 4.1 generation, intended for high-volume, latency-sensitive tasks. It keeps the 1M-token context window and is served only through OpenAI's API.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-4o": {
+    "name": "OpenAI: GPT-4o",
+    "description": "GPT-4o is OpenAI's omni model, accepting text and image input with text output. It offers a 128k-token context window, is built for fast general-purpose multimodal assistance, and is served only through OpenAI's API.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-4o-mini": {
+    "name": "OpenAI: GPT-4o Mini",
+    "description": "GPT-4o Mini is OpenAI's small multimodal model, accepting text and image input over a 128k-token context window. It is positioned for high-volume vision and text tasks at low cost.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-6.2-astra-max": {
+    "name": "OpenAI: GPT-6.2 Astra (Max)",
+    "description": "GPT-6.2 Astra is the flagship of OpenAI's GPT-6.2 series, built for engineering, professional and scientific work. It accepts text, image and file input over a 1.05M-token context, with the Max variant at the highest reasoning effort.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-6-luna-low": {
+    "name": "OpenAI: GPT-6 Luna (Low)",
+    "description": "GPT-6 Luna is OpenAI's fast, cost-efficient model in the GPT-6 series, below GPT-6 Sol. It handles high-volume chat and lightweight agentic work over a 1.05M-token context; the Low variant keeps reasoning effort low.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-6-luna-non-reasoning": {
+    "name": "OpenAI: GPT-6 Luna (Non-Reasoning)",
+    "description": "GPT-6 Luna is OpenAI's fast, cost-efficient model in the GPT-6 series, below GPT-6 Sol. This Non-Reasoning variant skips the thinking phase for latency-sensitive chat and classification over a 1.05M-token context.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-6-luna-max": {
+    "name": "OpenAI: GPT-6 Luna (Max)",
+    "description": "GPT-6 Luna is OpenAI's fast, cost-efficient model in the GPT-6 series, below GPT-6 Sol. The Max variant raises reasoning effort for harder tasks while keeping Luna's 1.05M-token context window.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-6.1-terra-low": {
+    "name": "OpenAI: GPT-6.1 Terra (Low)",
+    "description": "GPT-6.1 Terra is the mid-tier model in OpenAI's GPT-6.1 series, priced below GPT-6.1 Sol. It handles everyday agentic, coding and writing work with screenshot understanding over a 1.05M-token context, at the Low reasoning setting.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-6.1-terra-max": {
+    "name": "OpenAI: GPT-6.1 Terra (Max)",
+    "description": "GPT-6.1 Terra is the mid-tier model in OpenAI's GPT-6.1 series, priced below GPT-6.1 Sol. It handles everyday agentic, coding and writing work with screenshot understanding over a 1.05M-token context, at the Max reasoning setting.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-6-sol-daybreak-blue-max": {
+    "name": "OpenAI: GPT-6 Sol (Daybreak Blue, Max)",
+    "description": "GPT-6 Sol is OpenAI's high-end cost-efficient model in the GPT-6 series, below Astra and above Luna. The Daybreak Blue Max build runs at the highest reasoning effort over a 1.05M-token context.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-6.2-sol-max": {
+    "name": "OpenAI: GPT-6.2 Sol (Max)",
+    "description": "GPT-6.2 Sol is an upgrade to GPT-6.1 Sol, positioned below the flagship GPT-6.2 Astra. It is a versatile everyday model over a 1.05M-token context, with the Max variant at the highest reasoning effort.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-oss-120b": {
+    "name": "OpenAI: GPT-OSS 120B",
+    "description": "GPT-OSS 120B is OpenAI's open-weight 117B-parameter mixture-of-experts model, activating 5.1B parameters per forward pass. It is released under Apache 2.0 for reasoning, agentic and general production use, with a 128k-token context window.",
+    "avatar": "./models/openai/default.png"
+  },
+  "gpt-oss-20b": {
+    "name": "OpenAI: GPT-OSS 20B",
+    "description": "GPT-OSS 20B is OpenAI's open-weight 21B-parameter model under Apache 2.0, using a mixture of experts with 3.6B active parameters. It is designed for reasoning and agentic tasks within a 128k-token context window.",
+    "avatar": "./models/openai/default.png"
+  }
+}

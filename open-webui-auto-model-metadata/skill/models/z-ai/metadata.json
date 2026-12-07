@@ -1,0 +1,32 @@
+{
+  "glm-z1-air": {
+    "name": "Z.ai: GLM-Z1 Air",
+    "description": "GLM-Z1 Air is the lightweight reasoning model in Z.ai's GLM-Z1 line. It shows a thinking process before answering and is intended for cost-sensitive deployments that still need multi-step reasoning.",
+    "avatar": "./models/z-ai/default.png"
+  },
+  "glm-4-plus": {
+    "name": "Z.ai: GLM-4 Plus",
+    "description": "GLM-4 Plus is the premium tier of Z.ai's proprietary GLM-4 family, tuned for reasoning, coding and multilingual assistant work. It offers a 128k-token context window and is served through Z.ai's API.",
+    "avatar": "./models/z-ai/default.png"
+  },
+  "glm-4-air": {
+    "name": "Z.ai: GLM-4 Air",
+    "description": "GLM-4 Air is the lightweight tier of Z.ai's GLM-4 family, built for fast and cost-effective inference. It keeps the family's instruction-following and multilingual behavior at a smaller serving cost.",
+    "avatar": "./models/z-ai/default.png"
+  },
+  "glm-z1": {
+    "name": "Z.ai: GLM-Z1",
+    "description": "GLM-Z1 is the full-size reasoning model in Z.ai's GLM-Z1 line, exposing a thinking process before answering. It is aimed at complex problem-solving over a 128k-token context window and is served through Z.ai's API.",
+    "avatar": "./models/z-ai/default.png"
+  },
+  "glm-4v": {
+    "name": "Z.ai: GLM-4V",
+    "description": "GLM-4V is the vision-language member of Z.ai's GLM-4 family, accepting image and text input. It answers questions about visual content, charts and documents and is served through Z.ai's API.",
+    "avatar": "./models/z-ai/default.png"
+  },
+  "glm-5.4-max": {
+    "name": "Z.ai: GLM-5.4 (Max)",
+    "description": "GLM-5.4 is Z.ai's first flagship model with native vision, built on the company's Loop Transformer architecture. It accepts text, image and video input over a 1M-token context, with the Max variant at the highest reasoning effort.",
+    "avatar": "./models/z-ai/default.png"
+  }
+}

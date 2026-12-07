@@ -1,0 +1,12 @@
+{
+  "olmo-2-13b-instruct": {
+    "name": "AllenAI: OLMo 2 13B Instruct",
+    "description": "OLMo 2 13B Instruct is the 13B instruction-tuned model in AllenAI's fully open OLMo 2 family. Its weights, training data and code are released together, making the full pipeline reproducible for research and fine-tuning.",
+    "avatar": "./models/allenai/default.png"
+  },
+  "olmo-2-7b-instruct": {
+    "name": "AllenAI: OLMo 2 7B Instruct",
+    "description": "OLMo 2 7B Instruct is the 7B instruction-tuned model in AllenAI's fully open OLMo 2 family. It ships with its training data and code, so it suits reproducible research and fine-tuning on modest hardware.",
+    "avatar": "./models/allenai/default.png"
+  }
+}

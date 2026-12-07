@@ -1,0 +1,7 @@
+{
+  "a-x-k2": {
+    "name": "SK Telecom: A.X-K2",
+    "description": "A.X-K2 is SK Telecom's model in the A.X line, with a 262k-token context window. It is served through SK Telecom's own API for Korean and multilingual text work.",
+    "avatar": "./models/sk-telecom/default.png"
+  }
+}

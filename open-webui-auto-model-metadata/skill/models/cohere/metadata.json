@@ -1,0 +1,12 @@
+{
+  "tiny-aya-global": {
+    "name": "Cohere: Tiny Aya Global",
+    "description": "Tiny Aya Global is Cohere's smallest and fastest model, with a measured time to first token of about 0.21 seconds. It belongs to Cohere's multilingual Aya research family and is built for high-volume, latency-sensitive text work.",
+    "avatar": "./models/cohere/default.png"
+  },
+  "command-a-plus": {
+    "name": "Cohere: Command A+",
+    "description": "Command A+ is Cohere's flagship model for enterprise agentic workflows, accepting text and image input with a 192k-token context window. It supports native tool calling with strict tool schemas and structured outputs.",
+    "avatar": "./models/cohere/default.png"
+  }
+}

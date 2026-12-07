@@ -1,0 +1,32 @@
+{
+  "magistral-small": {
+    "name": "Mistral: Magistral Small",
+    "description": "Magistral Small is Mistral's 24B reasoning model, trained to expose a transparent thinking process. It supports a 128k-token context window and multiple languages, and is released as open weights under Apache 2.0.",
+    "avatar": "./models/mistralai/default.png"
+  },
+  "mistral-large-2": {
+    "name": "Mistral: Mistral Large 2",
+    "description": "Mistral Large 2 is Mistral's 123B-parameter flagship of the Large 2 generation, tuned for reasoning, code and multilingual work. It offers a 128k-token context window and is offered under Mistral's research license rather than as fully open weights.",
+    "avatar": "./models/mistralai/default.png"
+  },
+  "mistral-small-latest": {
+    "name": "Mistral: Mistral Small",
+    "description": "Mistral Small is Mistral's mid-sized model for everyday tasks, balancing speed against capability. The current generation uses a 24B-parameter design with a 128k-token context window and is released under Apache 2.0.",
+    "avatar": "./models/mistralai/default.png"
+  },
+  "codestral-latest": {
+    "name": "Mistral: Codestral",
+    "description": "Codestral is Mistral's code-specialized model, trained for completion, generation and repair across dozens of programming languages. The current release supports a 256k-token context window and is served through Mistral's dedicated code endpoint.",
+    "avatar": "./models/mistralai/default.png"
+  },
+  "open-mistral-nemo": {
+    "name": "Mistral: Mistral Nemo",
+    "description": "Mistral Nemo is a 12B-parameter open-weight model from the Mistral-Nemo collaboration with NVIDIA. It offers a 128k-token context window and is released under Apache 2.0 for local deployment.",
+    "avatar": "./models/mistralai/default.png"
+  },
+  "mistral-large-4-high": {
+    "name": "Mistral: Mistral Large 4 (High)",
+    "description": "Mistral Large 4 is the fourth generation of Mistral's flagship Large model, served here at the High reasoning tier. It is positioned for complex reasoning, coding and multilingual work.",
+    "avatar": "./models/mistralai/default.png"
+  }
+}

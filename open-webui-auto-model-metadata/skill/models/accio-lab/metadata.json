@@ -1,0 +1,7 @@
+{
+  "default": {
+    "name": "Accio Lab: Default Model",
+    "description": "Accio Lab's default model entry, used when the instance addresses a model as `accio-lab/default`. It carries provider-level metadata only, so replace it with a specific model id if Accio Lab publishes one.",
+    "avatar": "./models/accio-lab/default.png"
+  }
+}

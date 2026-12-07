@@ -1,0 +1,7 @@
+{
+  "celeris-1": {
+    "name": "Celeris: Celeris-1",
+    "description": "Celeris-1 is Celeris's first-generation model, tuned for very low time to first answer token. It is aimed at latency-sensitive voice and agent use cases.",
+    "avatar": "./models/celeris/default.png"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "midm-k-3.0-pro": {
+    "name": "Korea Telecom: Mi:dm K 3.0 Pro",
+    "description": "Mi:dm K 3.0 Pro is Korea Telecom's mixture-of-experts reasoning model, with 120B total and 12B active parameters. It combines Mamba, mixture-of-experts and attention layers over a 262k-token context window.",
+    "avatar": "./models/korea-telecom/default.png"
+  }
+}

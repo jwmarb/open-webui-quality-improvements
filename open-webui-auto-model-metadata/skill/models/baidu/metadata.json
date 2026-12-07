@@ -1,0 +1,7 @@
+{
+  "ernie-5.5-flash-preview": {
+    "name": "Baidu: ERNIE 5.5 Flash Preview",
+    "description": "ERNIE 5.5 Flash Preview is Baidu's preview model in the ERNIE 5.5 line, with a 280B-parameter design and a 1M-token context window. It targets coding, agentic, knowledge-work and deep-research tasks.",
+    "avatar": "./models/baidu/default.png"
+  }
+}

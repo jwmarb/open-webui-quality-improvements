@@ -1,0 +1,47 @@
+{
+  "llama-4-maverick": {
+    "name": "Meta: Llama 4 Maverick",
+    "description": "Llama 4 Maverick is Meta's 128-expert mixture-of-experts model, activating 17B of roughly 400B parameters. It accepts text and image input over a 512k-token served context, and is released as open weights under the Llama 4 license.",
+    "avatar": "./models/meta/default.png"
+  },
+  "llama-4-scout": {
+    "name": "Meta: Llama 4 Scout",
+    "description": "Llama 4 Scout is Meta's 16-expert mixture-of-experts model, activating 17B of 109B parameters. Meta specifies a context window of up to 10M tokens, making it the longest-context Llama 4 variant.",
+    "avatar": "./models/meta/default.png"
+  },
+  "llama-3.3-70b-instruct": {
+    "name": "Meta: Llama 3.3 70B Instruct",
+    "description": "Llama 3.3 70B Instruct is Meta's multilingual 70B model, instruction-tuned for dialogue and general assistant use. It offers a 128k-token context window and is released as open weights under the Llama 3.3 license.",
+    "avatar": "./models/meta/default.png"
+  },
+  "llama-3.1-405b-instruct": {
+    "name": "Meta: Llama 3.1 405B Instruct",
+    "description": "Llama 3.1 405B Instruct is the largest dense model in Meta's Llama 3.1 family, released as open weights. It carries a 128k-token context window and is intended for general reasoning, coding and multilingual work.",
+    "avatar": "./models/meta/default.png"
+  },
+  "llama-3.1-70b-instruct": {
+    "name": "Meta: Llama 3.1 70B Instruct",
+    "description": "Llama 3.1 70B Instruct is the 70B instruction-tuned model in Meta's Llama 3.1 family. It offers a 128k-token context window and is widely supported across hosting providers and local runtimes.",
+    "avatar": "./models/meta/default.png"
+  },
+  "muse-wonder-max": {
+    "name": "Meta: Muse Wonder (Max)",
+    "description": "Muse Wonder is Meta's frontier reasoning model for complex personal and professional agentic tasks. It accepts text, image, video, audio and PDF input over a 1M-token context; the Max variant runs at the highest reasoning effort.",
+    "avatar": "./models/meta/default.png"
+  },
+  "muse-wonder-high": {
+    "name": "Meta: Muse Wonder (High)",
+    "description": "Muse Wonder is Meta's frontier reasoning model for complex personal and professional agentic tasks. It accepts text, image, video, audio and PDF input over a 1M-token context; the High variant trades some reasoning depth for latency.",
+    "avatar": "./models/meta/default.png"
+  },
+  "muse-ember-max": {
+    "name": "Meta: Muse Ember (Max)",
+    "description": "Muse Ember is Meta's smallest and most efficient reasoning model, built for repeated agentic work such as tool calls, coding subtasks and routing. It accepts multimodal input over a 1M-token context, with the Max variant at the highest reasoning effort.",
+    "avatar": "./models/meta/default.png"
+  },
+  "muse-glimmer-high": {
+    "name": "Meta: Muse Glimmer High",
+    "description": "Muse Glimmer High is a Meta Muse-family model with a 128k-token context window, served at the High reasoning tier. Meta's Muse line also includes the Wonder and Ember models.",
+    "avatar": "./models/meta/default.png"
+  }
+}

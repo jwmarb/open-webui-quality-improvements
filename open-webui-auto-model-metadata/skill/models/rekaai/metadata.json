@@ -1,0 +1,17 @@
+{
+  "reka-flash-2": {
+    "name": "Reka AI: Reka Flash 2",
+    "description": "Reka Flash 2 is Reka AI's fast multimodal model, built for image and video understanding at low latency. It accepts text, image and video input and is intended for real-time assistants.",
+    "avatar": "./models/rekaai/default.png"
+  },
+  "reka-core-2": {
+    "name": "Reka AI: Reka Core 2",
+    "description": "Reka Core 2 is Reka AI's most capable multimodal model, aimed at complex image, video and document understanding. It is the higher-capacity option above Flash and Edge in the Reka line.",
+    "avatar": "./models/rekaai/default.png"
+  },
+  "reka-edge-2": {
+    "name": "Reka AI: Reka Edge 2",
+    "description": "Reka Edge 2 is Reka AI's 7B open-weight multimodal model, accepting image, video and text input with a 16k-token context window. It is released as open weights and tuned for efficient edge and on-premises deployment.",
+    "avatar": "./models/rekaai/default.png"
+  }
+}

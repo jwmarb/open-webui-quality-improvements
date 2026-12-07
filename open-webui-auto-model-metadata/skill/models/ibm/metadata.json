@@ -1,0 +1,27 @@
+{
+  "granite-3.0-8b-instruct": {
+    "name": "IBM: Granite 3.0 8B Instruct",
+    "description": "Granite 3.0 8B Instruct is IBM's mid-sized enterprise model in the open-weight Granite 3.0 family. It is instruction-tuned for business tasks over a 128k-token context window and is released under Apache 2.0 for on-premises use.",
+    "avatar": "./models/ibm/default.png"
+  },
+  "granite-3.0-2b-instruct": {
+    "name": "IBM: Granite 3.0 2B Instruct",
+    "description": "Granite 3.0 2B Instruct is the smallest model in IBM's Granite 3.0 family, targeting resource-constrained deployments. It keeps instruction following and a 128k-token context window, and is released under Apache 2.0 for on-premises use.",
+    "avatar": "./models/ibm/default.png"
+  },
+  "granite-20b-code-instruct": {
+    "name": "IBM: Granite 20B Code Instruct",
+    "description": "Granite 20B Code Instruct is IBM's code-specialized Granite model, tuned for generation, explanation and repair. It supports fill-in-the-middle completion for IDE use and is intended for on-premises enterprise coding assistants rather than general chat.",
+    "avatar": "./models/ibm/default.png"
+  },
+  "granite-4.2-3b": {
+    "name": "IBM: Granite 4.2 3B",
+    "description": "Granite 4.2 3B is IBM's compact model in the Granite 4.2 line, with a 128k-token context window. It is sized for low-cost enterprise tasks and deployment on modest hardware.",
+    "avatar": "./models/ibm/default.png"
+  },
+  "granite-4.0": {
+    "name": "IBM: Granite 4.0",
+    "description": "Granite 4.0 is IBM's enterprise model in the Granite 4 generation, with a 128k-token context window. It is aimed at document, code and business-process tasks in governed or on-premises deployments.",
+    "avatar": "./models/ibm/default.png"
+  }
+}

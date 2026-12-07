@@ -1,0 +1,42 @@
+{
+  "deepseek-r1": {
+    "name": "DeepSeek: DeepSeek R1",
+    "description": "DeepSeek R1 is DeepSeek's open-weight reasoning model, a 671B-parameter mixture of experts with 37B parameters active per token. It exposes its reasoning tokens over a 164k-token context window and is released under the MIT license.",
+    "avatar": "./models/deepseek/default.png"
+  },
+  "deepseek-v3.1": {
+    "name": "DeepSeek: DeepSeek V3.1",
+    "description": "DeepSeek V3.1 is an update to the V3 line, keeping the 671B-parameter mixture-of-experts design with 37B active parameters. It offers a 164k-token context window and supports both reasoning and non-reasoning modes.",
+    "avatar": "./models/deepseek/default.png"
+  },
+  "deepseek-chat": {
+    "name": "DeepSeek: DeepSeek Chat",
+    "description": "DeepSeek Chat is the general-purpose V3 model, a 671B-parameter mixture of experts that activates 37B parameters per token. It carries a 164k-token context window and is tuned for instruction following and coding.",
+    "avatar": "./models/deepseek/default.png"
+  },
+  "deepseek-coder": {
+    "name": "DeepSeek: DeepSeek Coder",
+    "description": "DeepSeek Coder is the code-focused branch of the DeepSeek family, trained on source code and repository data. It is intended for code completion, generation and repair rather than general chat.",
+    "avatar": "./models/deepseek/default.png"
+  },
+  "deepseek-math": {
+    "name": "DeepSeek: DeepSeek Math",
+    "description": "DeepSeek Math is a 7B-parameter dense model trained on large-scale mathematical web data. It is aimed at step-by-step problem solving and proof-style reasoning rather than broad general chat.",
+    "avatar": "./models/deepseek/default.png"
+  },
+  "deepseek-v4.1-flash-1017-non-reasoning": {
+    "name": "DeepSeek: DeepSeek V4.1 Flash 1017 (Non-Reasoning)",
+    "description": "DeepSeek V4.1 Flash 1017 is the October 2026 snapshot of DeepSeek's Flash model, a sparse mixture of experts with a 1M-token context window. This Non-Reasoning variant skips the thinking phase to prioritize speed and cost.",
+    "avatar": "./models/deepseek/default.png"
+  },
+  "deepseek-v4.1-flash-1017-max": {
+    "name": "DeepSeek: DeepSeek V4.1 Flash 1017 (Max)",
+    "description": "DeepSeek V4.1 Flash 1017 is the October 2026 snapshot of DeepSeek's Flash model, a sparse mixture of experts with a 1M-token context window. The Max variant runs at the highest reasoning effort for harder tasks.",
+    "avatar": "./models/deepseek/default.png"
+  },
+  "deepseek-v4-pro-0813-max": {
+    "name": "DeepSeek: DeepSeek V4 Pro 0813 Max",
+    "description": "DeepSeek V4 Pro 0813 is DeepSeek's general-availability large mixture-of-experts model, replacing the preview releases of the V4 Pro line. It offers a 1M-token context window for long-context work and is served at the Max reasoning effort.",
+    "avatar": "./models/deepseek/default.png"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "jt-4.1-flash-236b-a21b": {
+    "name": "China Mobile: JT-4.1 Flash 236B A21B",
+    "description": "JT-4.1 Flash is China Mobile's mixture-of-experts model with 236B total and 21B active parameters. It carries a 262k-token context window and sits in the Flash tier for faster inference.",
+    "avatar": "./models/china-mobile/default.png"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "jina-embeddings-v3": {
+    "name": "Jina AI: Jina Embeddings V3",
+    "description": "Jina Embeddings V3 is a multilingual text-embedding model with an 8192-token input window. It returns fixed-length vectors for retrieval, clustering and RAG pipelines, with task-specific adapters for each use.",
+    "avatar": "./models/jinaai/default.png"
+  },
+  "jina-reranker-v2": {
+    "name": "Jina AI: Jina Reranker V2",
+    "description": "Jina Reranker V2 is a multilingual cross-encoder that reorders retrieved passages by relevance. It is used as a second stage after embedding search, improving precision in RAG and search pipelines.",
+    "avatar": "./models/jinaai/default.png"
+  }
+}

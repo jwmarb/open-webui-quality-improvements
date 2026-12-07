@@ -1,0 +1,17 @@
+{
+  "minicpm-v": {
+    "name": "OpenBMB: MiniCPM-V",
+    "description": "MiniCPM-V is OpenBMB's vision-language model, built to run multimodal tasks on edge devices. It accepts image and text input and returns text, with a small enough footprint for local deployment.",
+    "avatar": "./models/openbmb/default.png"
+  },
+  "minicpm-m": {
+    "name": "OpenBMB: MiniCPM-M",
+    "description": "MiniCPM-M is the medium-sized entry in OpenBMB's MiniCPM family. It is intended for on-device and edge deployment, where memory and latency matter more than maximum capacity.",
+    "avatar": "./models/openbmb/default.png"
+  },
+  "minicpm5-15b-a2.5b": {
+    "name": "OpenBMB: MiniCPM5-15B-A2.5B",
+    "description": "MiniCPM5-15B-A2.5B is OpenBMB's mixture-of-experts model with 15B total and 2.5B active parameters. It is intended for lightweight agentic and text workloads.",
+    "avatar": "./models/openbmb/default.png"
+  }
+}

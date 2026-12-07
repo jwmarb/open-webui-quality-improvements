@@ -1,0 +1,7 @@
+{
+  "default": {
+    "name": "LG AI: Default Model",
+    "description": "LG AI's default model entry, used when the instance addresses a model as `lg-ai/default`. It carries provider-level metadata only, so replace it with a specific model id if LG AI publishes one.",
+    "avatar": "./models/lg-ai/default.png"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "hermes-3-llama-3.1-405b": {
+    "name": "Nous Research: Hermes 3 405B",
+    "description": "Hermes 3 405B is Nous Research's instruction-tuned derivative of Llama 3.1 405B. It is released as open weights, tuned for instruction following, role-play and agentic use over a 128k-token context window.",
+    "avatar": "./models/nousresearch/default.png"
+  },
+  "hermes-3-llama-3.1-70b": {
+    "name": "Nous Research: Hermes 3 70B",
+    "description": "Hermes 3 70B is Nous Research's instruction-tuned derivative of Llama 3.1 70B. It is released as open weights, tuned for instruction following, role-play and agentic tool use over a 128k-token context window.",
+    "avatar": "./models/nousresearch/default.png"
+  },
+  "hermes-3-mixtral-8x22b": {
+    "name": "Nous Research: Hermes 3 Mixtral 8x22B",
+    "description": "Hermes 3 Mixtral 8x22B is Nous Research's instruction-tuned version of Mixtral 8x22B, a 141B-parameter mixture of experts with 39B active parameters. It keeps Mixtral's 64k-token context window and is tuned for instruction following and role-play.",
+    "avatar": "./models/nousresearch/default.png"
+  },
+  "hermes-2-pro-llama-3-8b": {
+    "name": "Nous Research: Hermes 2 Pro 8B",
+    "description": "Hermes 2 Pro 8B is Nous Research's instruction-tuned derivative of Llama 3 8B. It is released as open weights, tuned for chat, function calling and structured output within its base 8k-token context window.",
+    "avatar": "./models/nousresearch/default.png"
+  }
+}

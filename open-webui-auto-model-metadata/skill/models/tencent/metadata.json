@@ -1,0 +1,7 @@
+{
+  "tencent-hy4": {
+    "name": "Tencent: Hy4",
+    "description": "Hy4 is Tencent's official release in the Hunyuan line, improving on Hy4 Preview with stronger agentic and long-horizon productivity performance. It offers a 1M-token context window and is served through Tencent's API.",
+    "avatar": "./models/tencent/default.png"
+  }
+}

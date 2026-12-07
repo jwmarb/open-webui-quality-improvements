@@ -1,0 +1,17 @@
+{
+  "step-2-16k": {
+    "name": "StepFun: Step-2 16K",
+    "description": "Step-2 16K is StepFun's mixture-of-experts model from the Step-2 generation, configured with a 16k-token context window. It is intended for document and chat tasks that fit within that window.",
+    "avatar": "./models/stepfun/default.png"
+  },
+  "step-1-128k": {
+    "name": "StepFun: Step-1 128K",
+    "description": "Step-1 128K is a StepFun model configured with a 128k-token context window, where the 128K suffix describes context size rather than parameter count. It is intended for long-document summarization and multi-file analysis.",
+    "avatar": "./models/stepfun/default.png"
+  },
+  "step-5": {
+    "name": "StepFun: Step 5",
+    "description": "Step 5 is StepFun's flagship agentic model, a sparse mixture of experts with 600B total and 27B active parameters. It accepts text, image and video input over a 1M-token context window.",
+    "avatar": "./models/stepfun/default.png"
+  }
+}

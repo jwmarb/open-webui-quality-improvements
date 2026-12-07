@@ -1,0 +1,7 @@
+{
+  "default": {
+    "name": "Yuxinlu: Default Model",
+    "description": "Yuxinlu's default model entry, used when the instance addresses a model as `yuxinlu1/default`. It carries provider-level metadata only, so replace it with a specific model id if Yuxinlu publishes one.",
+    "avatar": "./models/yuxinlu1/default.png"
+  }
+}

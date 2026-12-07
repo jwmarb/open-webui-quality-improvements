@@ -1,0 +1,57 @@
+{
+  "qwen3-235b-a22b": {
+    "name": "Qwen: Qwen3 235B A22B",
+    "description": "Qwen3 235B A22B is Alibaba's open-weight mixture-of-experts model, with 235B total and 22B active parameters. It supports thinking and non-thinking modes over a 262k-token context window and is released under Apache 2.0.",
+    "avatar": "./models/qwen/default.png"
+  },
+  "qwen3-32b": {
+    "name": "Qwen: Qwen3 32B",
+    "description": "Qwen3 32B is a dense 32.8B-parameter model in Alibaba's Qwen3 series. It offers a 128k-token context window, switches between thinking and direct-answer modes, and is released as open weights under Apache 2.0.",
+    "avatar": "./models/qwen/default.png"
+  },
+  "qwen3-8b": {
+    "name": "Qwen: Qwen3 8B",
+    "description": "Qwen3 8B is a dense model in Alibaba's Qwen3 text series. It supports thinking and non-thinking modes over a long context window and is released as open weights under Apache 2.0.",
+    "avatar": "./models/qwen/default.png"
+  },
+  "qwq-32b": {
+    "name": "Qwen: QwQ 32B",
+    "description": "QwQ 32B is a 32B-parameter reasoning model from Alibaba's Qwen team. It exposes a thinking process before answering, supports a 128k-token context window, and is released as open weights under Apache 2.0.",
+    "avatar": "./models/qwen/default.png"
+  },
+  "qwen2.5-72b-instruct": {
+    "name": "Qwen: Qwen2.5 72B Instruct",
+    "description": "Qwen2.5 72B Instruct is the large dense model of Alibaba's Qwen2.5 generation. It carries a 128k-token context window, is tuned for multilingual instruction following and coding, and is released as open weights under the Qwen License.",
+    "avatar": "./models/qwen/default.png"
+  },
+  "qwen4-35b-a3b-xhigh": {
+    "name": "Qwen: Qwen4 35B A3B (xHigh)",
+    "description": "Qwen4 35B A3B is Alibaba's open-weight multimodal model, built on the same architecture as Qwen4 Max with 35B total and 3B active parameters. The xHigh variant runs at a high reasoning effort over a 1M-token context.",
+    "avatar": "./models/qwen/default.png"
+  },
+  "qwen4-max": {
+    "name": "Qwen: Qwen4 Max",
+    "description": "Qwen4 Max is the flagship of Alibaba's Qwen4 series, accepting text, image and video input with a 1M-token context window. It has reasoning enabled by default and is served as a proprietary model.",
+    "avatar": "./models/qwen/default.png"
+  },
+  "qwen3.5-omni-plus": {
+    "name": "Qwen: Qwen3.5 Omni Plus",
+    "description": "Qwen3.5 Omni Plus is the premium tier of Alibaba's Qwen3.5 Omni line, with a 256k-token context window. The Omni family accepts text, image, audio and video input and returns text.",
+    "avatar": "./models/qwen/default.png"
+  },
+  "qwen3.5-122b-a10b": {
+    "name": "Qwen: Qwen3.5 122B A10B",
+    "description": "Qwen3.5 122B A10B is Alibaba's native vision-language mixture-of-experts model, with 122B total and 10B active parameters. It uses hybrid linear attention over a 262k-token context window and is released as open weights.",
+    "avatar": "./models/qwen/default.png"
+  },
+  "qwen3.5-397b-a17b": {
+    "name": "Qwen: Qwen3.5 397B A17B",
+    "description": "Qwen3.5 397B A17B is the largest open vision-language model in Alibaba's Qwen3.5 series, with 397B total and 17B active parameters. It uses hybrid linear attention and a 262k-token context window.",
+    "avatar": "./models/qwen/default.png"
+  },
+  "qwen3.5-9b": {
+    "name": "Qwen: Qwen3.5 9B",
+    "description": "Qwen3.5 9B is Alibaba's compact multimodal model, handling text, image and video input over a 262k-token context window. It is released as open weights for local multimodal deployment.",
+    "avatar": "./models/qwen/default.png"
+  }
+}

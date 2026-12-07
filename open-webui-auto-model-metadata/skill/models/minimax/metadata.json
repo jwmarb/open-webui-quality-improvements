@@ -1,0 +1,17 @@
+{
+  "minimax-text-01": {
+    "name": "MiniMax: Text-01",
+    "description": "MiniMax Text-01 is a 456B-parameter mixture-of-experts model with 45.9B active parameters. It uses hybrid lightning attention, with a native 1M-token context and an extended mode advertised at 4M tokens.",
+    "avatar": "./models/minimax/default.png"
+  },
+  "abab6.5s-chat": {
+    "name": "MiniMax: Abab 6.5S Chat",
+    "description": "ABAB 6.5S Chat is MiniMax's conversational model from the ABAB 6.5 series, tuned for chat and role-play. It is served through MiniMax's API rather than as open weights, and is not aimed at code generation or long-document analysis.",
+    "avatar": "./models/minimax/default.png"
+  },
+  "minimax-m4": {
+    "name": "MiniMax: MiniMax-M4",
+    "description": "MiniMax M4 is MiniMax's flagship multimodal reasoning model, with 2.74T total and 66B active parameters. It accepts text, image and video input over a 1M-token context for demanding agentic workloads.",
+    "avatar": "./models/minimax/default.png"
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "claude-opus-4": {
+    "name": "Anthropic: Claude Opus 4",
+    "description": "Claude Opus 4 is Anthropic's flagship model of the Opus 4 generation, built for complex reasoning, coding and analysis. It accepts text and image input with a 200k-token context window and supports extended thinking.",
+    "avatar": "./models/anthropic/default.png"
+  },
+  "claude-sonnet-4": {
+    "name": "Anthropic: Claude Sonnet 4",
+    "description": "Claude Sonnet 4 is the balanced tier of Anthropic's Sonnet 4 generation, sitting between Opus and Haiku. It handles coding, analysis and everyday agentic work with a 200k-token context window and optional extended thinking.",
+    "avatar": "./models/anthropic/default.png"
+  },
+  "claude-3.7-sonnet": {
+    "name": "Anthropic: Claude 3.7 Sonnet",
+    "description": "Claude 3.7 Sonnet introduced extended thinking to Anthropic's Claude line, letting the model spend extra tokens on hard problems. It keeps a 200k-token context window and accepts both text and image input.",
+    "avatar": "./models/anthropic/default.png"
+  },
+  "claude-3.5-sonnet": {
+    "name": "Anthropic: Claude 3.5 Sonnet",
+    "description": "Claude 3.5 Sonnet is the mid-tier model of Anthropic's 3.5 generation, known for strong coding and analysis at a lower price than Opus. It accepts text and image input with a 200k-token context window.",
+    "avatar": "./models/anthropic/default.png"
+  },
+  "claude-3.5-haiku": {
+    "name": "Anthropic: Claude 3.5 Haiku",
+    "description": "Claude 3.5 Haiku is the small, low-latency model of Anthropic's 3.5 generation, built for high-volume chat and classification. It retains a 200k-token context window and accepts text and image input.",
+    "avatar": "./models/anthropic/default.png"
+  },
+  "claude-fable-5.2-max": {
+    "name": "Anthropic: Claude Fable 5.2 (Max)",
+    "description": "Claude Fable 5.2 is Anthropic's most capable model for demanding technical work, improving on Fable 5.1 in coding, reasoning and vision. The Max build runs at the highest reasoning effort available for the model.",
+    "avatar": "./models/anthropic/default.png"
+  },
+  "claude-fable-5.2-xhigh": {
+    "name": "Anthropic: Claude Fable 5.2 (xHigh)",
+    "description": "Claude Fable 5.2 is Anthropic's most capable model for demanding technical work, improving on Fable 5.1 in coding, reasoning and vision. The xHigh build runs at a very high reasoning effort, below the Max setting.",
+    "avatar": "./models/anthropic/default.png"
+  },
+  "claude-fable-5.2-high": {
+    "name": "Anthropic: Claude Fable 5.2 (High)",
+    "description": "Claude Fable 5.2 is Anthropic's most capable model for demanding technical work, improving on Fable 5.1 in coding, reasoning and vision. The High build balances reasoning effort against latency and cost.",
+    "avatar": "./models/anthropic/default.png"
+  },
+  "claude-opus-5.5-max": {
+    "name": "Anthropic: Claude Opus 5.5 (Max)",
+    "description": "Claude Opus 5.5 is Anthropic's flagship for demanding reasoning, coding and long-horizon agentic work, succeeding Opus 5. It accepts text, image and file input with a 1M-token context window, and the Max build runs at the highest reasoning effort.",
+    "avatar": "./models/anthropic/default.png"
+  },
+  "claude-sonnet-5.5-max": {
+    "name": "Anthropic: Claude Sonnet 5.5 (Max)",
+    "description": "Claude Sonnet 5.5 is Anthropic's Sonnet-class model for well-scoped everyday work, succeeding Sonnet 5 as a direct upgrade. It handles feature work, bug fixes and similar tasks with a 1M-token context window at the Max reasoning effort.",
+    "avatar": "./models/anthropic/default.png"
+  },
+  "claude-haiku-5.5-max": {
+    "name": "Anthropic: Claude Haiku 5.5 (Max)",
+    "description": "Claude Haiku 5.5 is Anthropic's small, fast model for high-volume, cost-sensitive work such as summarization, subagents and browser use. It accepts text, image and file input with a 1M-token context window at the Max reasoning effort.",
+    "avatar": "./models/anthropic/default.png"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "default": {
+    "name": "Reflection: Default Model",
+    "description": "Reflection's default model entry, used when the instance addresses a model as `reflection/default`. It carries provider-level metadata only, so replace it with a specific model id when one is known.",
+    "avatar": "./models/reflection/default.png"
+  },
+  "beam-1.0": {
+    "name": "Reflection: Beam 1.0",
+    "description": "Reflection's Beam 1.0 is an open-weight reasoning model for coding and long-horizon agentic work. A sparse mixture of experts activates 23B of its 501B parameters, with a 1M-token context window.",
+    "avatar": "./models/reflection/default.png"
+  }
+}

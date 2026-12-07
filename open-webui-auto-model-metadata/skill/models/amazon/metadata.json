@@ -1,0 +1,7 @@
+{
+  "nova-2.0-pro": {
+    "name": "Amazon: Nova 2.0 Pro",
+    "description": "Nova 2.0 Pro is the Pro tier of Amazon's Nova 2 model generation, above the Lite tier. It offers a 256k-token context window for workloads that need more capacity than the compact Nova variants.",
+    "avatar": "./models/amazon/default.png"
+  }
+}

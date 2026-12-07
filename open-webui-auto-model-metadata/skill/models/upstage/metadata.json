@@ -1,0 +1,7 @@
+{
+  "solar-pro-4": {
+    "name": "Upstage: Solar Pro 4",
+    "description": "Solar Pro 4 is Upstage's flagship Solar model, with a 524k-token context window and text input. It is served as a proprietary model for long-document and agentic work.",
+    "avatar": "./models/upstage/default.png"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "mimo-7b-chat": {
+    "name": "Xiaomi: MiMo 7B Chat",
+    "description": "MiMo 7B Chat is a 7B-parameter chat model from Xiaomi's open-weight MiMo line. It offers a 32k-token context window and is tuned for conversational tasks and chat-oriented local deployment.",
+    "avatar": "./models/xiaomi-mimo/default.png"
+  }
+}

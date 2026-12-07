@@ -1,0 +1,7 @@
+{
+  "kimi-k3.1-pro": {
+    "name": "Moonshot: Kimi K3.1 Pro",
+    "description": "Kimi K3.1 Pro is Moonshot's flagship open-weight multimodal reasoning model and the post-trained successor to Kimi K3. It accepts text, image and video input, and carries a 1M-token context window for long-horizon coding and agentic work.",
+    "avatar": "./models/moonshot/default.png"
+  }
+}

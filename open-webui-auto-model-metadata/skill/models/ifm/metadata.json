@@ -1,0 +1,27 @@
+{
+  "k2-horizon-375b-a23b": {
+    "name": "IFM: K2 Horizon 375B A23B",
+    "description": "K2 Horizon 375B-A23B is the largest model in IFM's K2 Horizon line, a mixture of experts with 375B total and 23B active parameters. It offers a 524k-token context window for long-context work.",
+    "avatar": "./models/ifm/default.png"
+  },
+  "k2-horizon-32b": {
+    "name": "IFM: K2 Horizon 32B",
+    "description": "K2 Horizon 32B is the mid-sized dense model in IFM's K2 Horizon line, with a 524k-token context window. It targets general text work where the 375B model would be more capacity than the task needs.",
+    "avatar": "./models/ifm/default.png"
+  },
+  "k2-horizon-mova-36b-a4b": {
+    "name": "IFM: K2 Horizon MoVA 36B A4B",
+    "description": "K2 Horizon MoVA 36B-A4B is a mixture-of-experts variant in IFM's K2 Horizon line, with 36B total and 4B active parameters. It keeps the line's 524k-token context window while lowering per-token compute.",
+    "avatar": "./models/ifm/default.png"
+  },
+  "k2-horizon-7b": {
+    "name": "IFM: K2 Horizon 7B",
+    "description": "K2 Horizon 7B is the small dense model in IFM's K2 Horizon line, with a 524k-token context window. It is intended for cheaper inference and narrower tasks than the larger Horizon models.",
+    "avatar": "./models/ifm/default.png"
+  },
+  "k2-horizon-3.7b": {
+    "name": "IFM: K2 Horizon 3.7B",
+    "description": "K2 Horizon 3.7B is the smallest model in IFM's K2 Horizon line, with a 524k-token context window. It targets resource-constrained environments where a larger model would not fit.",
+    "avatar": "./models/ifm/default.png"
+  }
+}

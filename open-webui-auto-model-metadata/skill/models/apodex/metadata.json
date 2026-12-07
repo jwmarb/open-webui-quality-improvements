@@ -1,0 +1,12 @@
+{
+  "default": {
+    "name": "Apodex: Default Model",
+    "description": "Apodex's default model entry, used when the instance addresses a model as `apodex/default`. It carries provider-level metadata only, so replace it with a specific model id when one is known.",
+    "avatar": "./models/apodex/default.png"
+  },
+  "apodex-1.1": {
+    "name": "Apodex: Apodex 1.1",
+    "description": "Apodex 1.1 is Apodex's first numbered model release, with a 256k-token context window. It is the provider's flagship entry here and is intended for long-context work.",
+    "avatar": "./models/apodex/default.png"
+  }
+}

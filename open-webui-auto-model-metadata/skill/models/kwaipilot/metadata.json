@@ -1,0 +1,7 @@
+{
+  "default": {
+    "name": "Kwaipilot: Default Model",
+    "description": "Kwaipilot's default model entry, used when the instance addresses a model as `kwaipilot/default`. It carries provider-level metadata only, so replace it with a specific model id if Kwaipilot publishes one.",
+    "avatar": "./models/kwaipilot/default.png"
+  }
+}
