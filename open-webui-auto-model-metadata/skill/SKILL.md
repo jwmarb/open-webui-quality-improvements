@@ -8,7 +8,8 @@ description: Apply humanized names, researched descriptions, and family avatars 
 Every model in the picker shows up as a raw route id — `qwen/qwen4-35b-a3b` — with a generic
 name and no description. This skill gives every model a humanized name ("Brand: Model Name"),
 a short two-sentence description, and a family avatar, using the curated library bundled with this
-skill (`models/<family>/metadata.json` plus the avatar images next to it).
+skill (`models/<family>/metadata.json`); the avatar images themselves live in the git repo
+and reach the instance as URLs.
 
 **You never create model records.** This skill only updates models that already have a
 workspace record (Admin Panel → Workspace → Models). A served id with no record is reported
@@ -18,9 +19,11 @@ as skipped, never created.
 
 - The **model-metadata-tool** tool (installed alongside this skill by `install.py`).
   Its three methods: `list_models()`, `get_model(model_id)`, `update_model_metadata(model_id, name, description, avatar_path)`.
-- The **metadata library** in this skill bundle: `models/<family>/metadata.json` per family,
-  and the avatar images in the same folders. Read them with the built-in `read_skill_file`
-  tool (paths are virtual — e.g. `models/qwen/metadata.json`).
+- The **metadata library** in this skill bundle — **text only**: `models/<family>/metadata.json`
+  per family, read with the built-in `read_skill_file` tool (paths are virtual — e.g.
+  `models/qwen/metadata.json`). The avatar **images** are not in the bundle: they live in
+  the git repo and reach this instance as URLs, so you cannot — and must not — check
+  whether an image file exists.
 - The tool's `jwt` Valve must hold an admin credential, and `dry_run` decides whether you
   apply or only report (see the run modes below).
 
@@ -66,12 +69,15 @@ If a `git pull` left conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) in any
      (`z.ai` → `z-ai`, `LG AI` → `lg-ai`). No folder → skip (`no family folder`).
    - Look up the model key in that folder's `metadata.json`. Not found → skip
      (`no metadata`). Found → you have the `name`, `description`, and `avatar`.
-4. Resolve the avatar for a matched entry, in this order:
+4. Resolve the avatar for a matched entry:
    - The entry's `avatar` path (e.g. `./models/qwen/default.png`) if it is not `null`.
-   - Otherwise the family's `default.png` if that file exists in the folder.
-   - Otherwise `null` — call `update_model_metadata` with `avatar_path: null`, which
-     leaves the existing avatar untouched. Never invent a path; the tool fails closed
-     on an unknown one.
+   - Otherwise the family default path `./models/<family>/default.png` — pass it
+     unconditionally. Do NOT test whether the file exists: the images are not in the
+     bundle, so you cannot see them.
+   - The **tool** is the gate: it fails closed on any path that is not published. On a
+     `failed` result whose error mentions the avatar, re-call
+     `update_model_metadata(..., avatar_path: null)` so the name and description still
+     apply, and list the model under Skipped with reason `no avatar`. Never invent a path.
 5. Call `update_model_metadata(model_id, name, description, avatar_path)` for each matched
    model. The tool reads the record, changes only those three fields, writes, and verifies
    by reading back. A `failed` result means the write did not stick — report it, do not retry
@@ -81,9 +87,10 @@ If a `git pull` left conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) in any
 
 Finish with three lists, in this order:
 
-- **Updated** — model id, old name → new name, avatar set (or left untouched).
+- **Updated** — model id, old name → new name, avatar: `<path>` (served by URL),
+  `left untouched`, or `no avatar`.
 - **Skipped** — model id and the reason: `no metadata`, `no family folder`,
-  `no provider segment`, `no workspace record`, `no write access`.
+  `no provider segment`, `no workspace record`, `no write access`, `no avatar`.
 - **Errors** — model id and the tool's error message verbatim.
 
 Then state the run mode: if the tool's `dry_run` Valve is `true`, say that nothing was
@@ -106,3 +113,6 @@ written and the operator should set `dry_run` to `false` and re-run to apply.
   a success, not an error.
 - If the tool reports an HTTP 401/403, the `jwt` Valve expired: tell the operator to refresh
   it (Admin Panel → Tools → model-metadata-tool) rather than reporting "no models to change".
+- An avatar is written as a URL pointing into the published repo; if that repo is
+  unreachable from the operator's browser, the picker shows the default image — report
+  that as a deployment note, not a write failure.

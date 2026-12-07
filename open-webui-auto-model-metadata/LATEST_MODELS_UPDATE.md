@@ -160,6 +160,7 @@ The updated metadata library is ready to use:
 - Reasoning models are highlighted with their thinking capabilities
 - Latest generations are prioritized over older models
 - All avatars are PNG format (Open WebUI 0.12.3 compatible)
+- PNG avatars are published to the repo and referenced by URL
 
 ---
 

@@ -6,7 +6,7 @@ Target: Open WebUI 0.12.3 · stdlib-only shipped scripts · repo conventions per
 ## Status
 
 - [x] Skeleton + this plan
-- [x] `tool.py` — companion Tool (Valves: base_url, jwt, dry_run; AVATARS table appended by install.py)
+- [x] `tool.py` — companion Tool (Valves: base_url, jwt, dry_run; AVATARS table appended by install.py) — **Superseded 2026-12-06: Valves now also include `avatar_base_url` + `probe_avatars`; install.py injects the keys-only `AVATAR_PATHS` list.**
 - [x] `skill/SKILL.md` + `skill/models/<family>/metadata.json` + avatars (qwen, google, meta, anthropic seeds)
 - [x] `install.py` — skill bundle + tool registration, --uninstall, idempotent
 - [x] `tests/` + `run_tests.sh` — offline suites (66 tests, all passing)
@@ -25,12 +25,12 @@ Target: Open WebUI 0.12.3 · stdlib-only shipped scripts · repo conventions per
 
 ## Contracts between modules
 
-- `tool.py` defines `class Tools` with `class Valves(BaseModel)`: `base_url: str = "http://localhost:8080"`, `jwt: str = ""`, `dry_run: bool = True`.
+- `tool.py` defines `class Tools` with `class Valves(BaseModel)`: `base_url: str = "http://localhost:8080"`, `jwt: str = ""`, `dry_run: bool = True`. **Superseded 2026-12-06: also `avatar_base_url: str` (published-repo raw URL) and `probe_avatars: bool = True`.**
   Methods (sync, urllib): `list_models()`, `get_model(model_id)`, `update_model_metadata(model_id, name, description, avatar_path)`.
-  Avatar table: module-level `AVATARS: dict[str, str]` mapping normalized relpath (e.g. `models/qwen/default.png`) → base64 string. Source file has an empty table + marker comment; install.py appends the real table.
-- `install.py` imports nothing from tool.py; it reads tool.py as text, appends the AVATARS table before `class Tools:` marker, uploads.
+  Avatar table: module-level `AVATARS: dict[str, str]` mapping normalized relpath (e.g. `models/qwen/default.png`) → base64 string. Source file has an empty table + marker comment; install.py appends the real table. **Superseded 2026-12-06: `AVATAR_PATHS` keys-only list + `raw.githubusercontent.com` URLs.**
+- `install.py` imports nothing from tool.py; it reads tool.py as text, appends the AVATARS table before `class Tools:` marker, uploads. **Superseded 2026-12-06: `AVATAR_PATHS` keys-only list + `raw.githubusercontent.com` URLs.**
 - Metadata library: `skill/models/<family>/metadata.json` = {model_id_suffix: {name, description, avatar}}; avatar is repo-relative path under skill/ or null.
-- Avatar resolution (shared logic, implemented in tool.py + mirrored in tests): entry avatar path → family `default.*` → skip (null avatar, keep existing).
+- Avatar resolution (shared logic, implemented in tool.py + mirrored in tests): entry avatar path → family `default.*` → skip (null avatar, keep existing). **Superseded 2026-12-06: the family default is passed unconditionally; the tool's keys-only `AVATAR_PATHS` lookup is the gate — unpublished paths fail closed, the run re-calls with `avatar_path: null` and reports `no avatar`.**
 
 ## Model id matching (left to builder — decided here)
 

@@ -30,11 +30,15 @@ The tool provides three methods:
 Key features:
 - **Read-modify-write pattern**: reads the full record, changes only name/description/avatar, writes back
 - **Read-back verification**: after writing, reads the record again to confirm the write stuck
-- **Fail-closed avatar resolution**: if an avatar path is not in the embedded library, the call fails
+- **Fail-closed avatar resolution**: if an avatar path is not published — not in the
+  keys-only `AVATAR_PATHS` list, or a definitive 404/410 on its URL — the call fails
 - **Idempotent**: if the record already matches the requested state, returns "unchanged"
 - **Dry run support**: when `dry_run` Valve is true, reports what would change without writing
 
-The tool embeds the avatar library as base64 in the tool body. `install.py` replaces the empty `AVATARS` table with the real one at install time.
+The tool injects the published avatar **paths** as a keys-only `AVATAR_PATHS` list in the
+tool body — no image bytes. The images stay in the repo and are written to
+`meta.profile_image_url` as `avatar_base_url`-rooted URLs. `install.py` replaces the empty
+`AVATAR_PATHS` table with the real one at install time.
 
 ### Metadata Library (`skill/models/`)
 
@@ -85,18 +89,25 @@ Examples:
 ## Avatar Resolution
 
 1. If the metadata entry has an `avatar` path (not null), use it
-2. Otherwise, use the family's `default.png` if it exists
-3. Otherwise, pass `null` to leave the existing avatar untouched
+2. Otherwise, use the family's `default.png` — passed unconditionally; whether it exists
+   is enforced by the tool's fail-closed lookup, not checked by the agent
+3. On an avatar failure the call fails closed; re-call with `avatar_path: null` so name +
+   description still land, and report the model under Skipped (`no avatar`)
 
-The tool resolves avatar paths against its embedded `AVATARS` table. Paths are normalized (lowercase, no leading `./`, no `skill/` prefix).
+The tool builds each avatar URL from the keys-only `AVATAR_PATHS` list:
+`normalize_avatar_key()` lowercases the path and strips prefixes (`./`, `skill/`), then
+`urllib.parse.quote(key, safe="/")` joins it onto the `avatar_base_url` Valve. Default base:
+`https://raw.githubusercontent.com/jwmarb/open-webui-quality-improvements/main/open-webui-auto-model-metadata/skill`
+(no trailing slash).
 
 ## Installation
 
 `install.py` performs:
-1. Build the skill bundle from `skill/` (text files as text, images as base64)
-2. Build the tool content by embedding the avatar library
+1. Build the skill bundle from `skill/` — **text only** (`SKILL.md` + `models/*/metadata.json` +
+   `models/AVATAR_SOURCES.md`; images are skipped, not an error)
+2. Build the tool content by injecting the keys-only `AVATAR_PATHS` table
 3. Create or update the tool via `/api/v1/tools/create` or `/update`
-4. Set the tool's Valves (base_url, jwt, dry_run) — only fill in missing values, never overwrite operator settings
+4. Set the tool's Valves (base_url, jwt, dry_run, avatar_base_url) — only fill in missing values, never overwrite operator settings; `probe_avatars` is not installer-set and stays at the tool's default (true)
 5. Create or update the skill via `/api/v1/skills/create` or `/update`
 6. Report created/updated/unchanged for each resource
 
@@ -105,12 +116,18 @@ The installer is idempotent and supports:
 - `--uninstall` — delete the tool and skill
 - `--private` — don't grant read access to every user
 - `--skip-jwt-valve` — don't copy the installer credential into the tool's jwt Valve
+- `--verify-avatars` — HEAD every avatar URL and fail, listing any not published on the
+  default branch
 
 ## Testing
 
 Offline tests in `tests/`:
-- `test_tool_logic.py` — tests pure functions in tool.py (ID normalization, avatar resolution, form building)
+- `test_tool_logic.py` — tests pure functions in tool.py (ID normalization, avatar URL
+  building, form building) and the avatar probe gate (urlopen patched: fail-closed on 404,
+  fail-open on transport errors, failure budget, and the no-Authorization JWT-leak guard)
 - `test_install.py` — tests install.py against an in-process FakeApi
+
+Avatar files are guarded by a web-safe magic-bytes check (PNG/JPEG/GIF/WEBP signatures).
 
 Run tests:
 ```bash
@@ -128,6 +145,13 @@ PYTHON=~/.conda/envs/open-webui/bin/python ./run_tests.sh
 ## Limitations
 
 - Open WebUI 0.12.3 silently rejects invalid avatars (including SVG) with HTTP 200 — read-back verification is mandatory
+- The server does no content check on an http `profile_image_url`: a 404 URL is accepted and
+  stored, so the model shows a broken image rather than an error — that is why `probe_avatars`
+  exists (the tool HEADs each URL before writing; `install.py --verify-avatars` checks ahead)
+- Avatar rendering has a runtime dependency on the public repo: the operator's browser must
+  reach `raw.githubusercontent.com`
+- `ENABLE_PROFILE_IMAGE_URL_FORWARDING` must be true (the env default) — with it false,
+  Open WebUI answers http avatar URLs with the default image, silently
 - No automatic avatar fetching from the web — the library is curated in git
 - No complex merge conflict resolution — the agent asks the user to choose
 - No changes to model parameters, access grants, or capabilities
@@ -138,4 +162,4 @@ PYTHON=~/.conda/envs/open-webui/bin/python ./run_tests.sh
 - Live integration tests against a running Open WebUI instance
 - Automated avatar harvesting from a running instance (read-only)
 - More family-specific avatars (currently seeded from ~/Nextcloud/Model Providers)
-- (Done — do not re-plan) Open WebUI 0.13.3's collection-wide changes are already handled: `is_active` at install.py:451-452, sharing via `/access/update` at :472, and the `/toggle` re-enable at :478
+- (Done — do not re-plan) Open WebUI 0.13.3's collection-wide changes are already handled: `is_active` at install.py:498-499, sharing via `/access/update` at :519, and the `/toggle` re-enable at :525

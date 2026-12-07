@@ -8,21 +8,21 @@ All components of the design spec have been implemented and tested.
 
 ### Core Components
 
-1. **tool.py** (360 lines)
+1. **tool.py** (471 lines)
    - Companion Tool for Open WebUI API access
    - Three methods: `list_models()`, `get_model()`, `update_model_metadata()`
-   - Valves: `base_url`, `jwt`, `dry_run`
+   - Valves: `base_url`, `jwt`, `dry_run`, `avatar_base_url`, `probe_avatars`
    - Read-modify-write pattern with read-back verification
    - Fail-closed avatar resolution
    - Idempotent operations
-   - Embedded avatar library (base64)
+   - Keys-only avatar allow-list; avatars served by URL
 
-2. **install.py** (736 lines)
+2. **install.py** (794 lines)
    - Registers skill and tool via Open WebUI API
    - Builds skill bundle from skill/ directory
-   - Embeds avatar library into tool body
+   - Injects the avatar path list into the tool body
    - Idempotent (created/updated/unchanged)
-   - Supports --dry-run, --uninstall, --private, --skip-jwt-valve
+   - Supports --dry-run, --uninstall, --private, --skip-jwt-valve, --verify-avatars, --avatar-base-url
    - Vendored credential/HTTP/TLS plumbing (ADR-0001)
 
 3. **skill/SKILL.md** (108 lines)
@@ -40,20 +40,20 @@ All components of the design spec have been implemented and tested.
 
 ### Testing
 
-5. **tests/test_tool_logic.py** (217 lines)
-   - 45 tests for pure functions in tool.py
-   - Tests: ID normalization, provider splitting, folder normalization, avatar resolution, MIME sniffing, form building, state matching
+5. **tests/test_tool_logic.py** (625 lines)
+   - 94 checks for pure functions in tool.py
+   - Tests: ID normalization, provider splitting, folder normalization, avatar resolution, avatar URL building, form building, state matching, and the avatar probe/gate (404/410 fail closed, transport fails open, credential-less HEAD guard, probe budget, definitive-positive-only verdict cache, skip annotation on every non-failed payload)
 
-6. **tests/test_install.py** (393 lines)
-   - 66 tests for install.py against in-process FakeApi
-   - Tests: avatar collection, skill bundle building, tool content building, upsert operations, uninstall, valve preservation
+6. **tests/test_install.py** (663 lines)
+   - 463 checks for install.py against in-process FakeApi
+   - Tests: avatar key collection, skill bundle building, tool content building (compile + literal_eval round-trip), upsert operations (including unchanged-bundle detection), uninstall, valve preservation, and verify_avatar_urls (--verify-avatars)
 
 7. **run_tests.sh** (55 lines)
    - Runs all offline test suites
    - Checks py_compile and pyflakes
    - Auto-selects conda environment
 
-**Total: 111 tests, all passing** ✅
+**Total: 557 checks, all passing** ✅
 
 ### Documentation
 
@@ -170,10 +170,10 @@ The implementation is complete and ready for use. To deploy:
 
 ```
 === test_tool_logic.py
-Total: 45  Passed: 45  Failed: 0
+Total: 85  Passed: 85  Failed: 0
 
 === test_install.py
-Total: 66  Passed: 66  Failed: 0
+Total: 463  Passed: 463  Failed: 0
 
 All tests passed. ✅
 ```

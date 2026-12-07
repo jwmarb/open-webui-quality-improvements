@@ -2,12 +2,13 @@
 """Install the Auto Model Metadata skill + companion Tool into an Open WebUI 0.12.3 instance.
 
 Creates (or updates in place):
-  * the skill  `auto-model-metadata`   (skill/** — SKILL.md, models/*/metadata.json, avatars)
-  * the tool   `model_metadata_tool`   (tool.py, with the avatar library embedded as base64)
+  * the skill  `auto-model-metadata`   (skill/** — SKILL.md, models/*/metadata.json, models/AVATAR_SOURCES.md)
+  * the tool   `model_metadata_tool`   (tool.py, with the published avatar paths injected as a keys-only table)
 
 The tool's Valves are set on first install: `base_url` (this instance), `jwt` (the admin
 credential used for the install — replace it with a long-lived `sk-` API key for unattended
-runs), and `dry_run` (true: the skill reports changes until an operator applies them).
+runs), `dry_run` (true: the skill reports changes until an operator applies them), and
+`avatar_base_url` (the published repo's raw URL — repoint only for a fork or mirror).
 Re-running never overwrites a Valve an operator has set in the UI.
 
     python install.py --base-url http://localhost:8080 --email admin@example.com --password '...'
@@ -32,7 +33,6 @@ Only Python's standard library is used.
 from __future__ import annotations
 
 import argparse
-import base64
 import getpass
 import json
 import os
@@ -55,10 +55,16 @@ SKILL_NAME = "Auto Model Metadata"
 
 TOOL_DESCRIPTION = (
     "Applies humanized names, descriptions, and avatars to workspace model records. "
-    "Read-modify-write through POST /api/v1/models/model/update, verified by reading back."
+    "Read-modify-write through POST /api/v1/models/model/update, verified by reading back. "
+    "Avatars are written as absolute https URLs served by the published repo — no image "
+    "bytes ship in the tool."
 )
 
-#: File types that go into the skill bundle as text, and as base64.
+#: Must equal tool.py's avatar_base_url Valve default (install.py reads tool.py
+#: as text; a test enforces they match).
+AVATAR_BASE_URL_DEFAULT = "https://raw.githubusercontent.com/jwmarb/open-webui-quality-improvements/main/open-webui-auto-model-metadata/skill"
+
+#: File types that go into the skill bundle as text (the bundle is text-only).
 TEXT_SUFFIXES = {".md", ".json", ".txt", ".yaml", ".yml"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
@@ -339,28 +345,27 @@ def grants_to_send(existing, public: bool) -> list[dict] | None:
 # --------------------------------------------------------------------------- bundle
 
 
-def collect_avatars() -> dict[str, str]:
-    """The avatar library: every image under skill/models/, keyed by its path
-    relative to skill/ (e.g. "models/qwen/default.png"), base64-encoded."""
+def collect_avatar_keys() -> list[str]:
+    """The published avatar paths, for the keys-only table in tool.py — no
+    bytes are shipped."""
     models_dir = SKILL_DIR / "models"
-    table: dict[str, str] = {}
+    keys: list[str] = []
     if not models_dir.is_dir():
-        return table
+        return keys
     for path in sorted(models_dir.rglob("*")):
         if not path.is_file():
             continue
         if path.suffix.lower() not in IMAGE_SUFFIXES:
             continue  # skip non-image files like metadata.json
-        rel = path.relative_to(SKILL_DIR).as_posix().lower()
-        table[rel] = base64.b64encode(path.read_bytes()).decode("ascii")
-    return table
+        keys.append(path.relative_to(SKILL_DIR).as_posix().lower())
+    return sorted(keys)
 
 
 def skill_files() -> list[dict]:
-    """The skill bundle: SKILL.md plus everything under skill/, as the
-    {"path", "content", "encoding"?} files the /api/v1/skills endpoints store.
-    Text files go in as text; images as base64 (0.12.3 allows binary files in a
-    bundle — utils/skill_files.py)."""
+    """The skill bundle: SKILL.md plus every text file under skill/, as the
+    {"path", "content"} files the /api/v1/skills endpoints store. The bundle
+    is text-only — images are not uploaded; the repo serves the avatars by
+    URL from the git repo."""
     if not SKILL_DIR.is_dir():
         raise SystemExit(f"\n{SKILL_DIR} does not exist — run this installer from a complete checkout")
     files = []
@@ -372,8 +377,9 @@ def skill_files() -> list[dict]:
         if suffix in TEXT_SUFFIXES:
             files.append({"path": rel, "content": path.read_text(encoding="utf-8")})
         elif suffix in IMAGE_SUFFIXES:
-            files.append({"path": rel, "content": base64.b64encode(path.read_bytes()).decode("ascii"),
-                          "encoding": "base64"})
+            # Images are not uploaded: the bundle is text-only and the repo
+            # serves the avatars by URL. They legitimately live under skill/models/.
+            continue
         else:
             raise SystemExit(f"\n{path}: unexpected file type in the skill bundle — "
                              f"keep text ({'/'.join(sorted(TEXT_SUFFIXES))}) and images "
@@ -384,19 +390,60 @@ def skill_files() -> list[dict]:
 
 
 def build_tool_content() -> str:
-    """tool.py with the avatar library embedded: the empty AVATARS table between
-    the markers is replaced with one base64 entry per image under skill/models/.
-    The table is keyed exactly the way tool.py's avatar_data_uri() looks it up."""
+    """tool.py with the avatar library injected: the empty AVATAR_PATHS list
+    between the markers is replaced with one entry per image under skill/models/
+    (the published path — no bytes). The keys are exactly the way tool.py's
+    avatar_url() looks them up."""
     source = TOOL_FILE.read_text(encoding="utf-8")
     start = source.find(AVATAR_START)
     end = source.find(AVATAR_END)
     if start < 0 or end < 0 or end < start:
         raise SystemExit(f"\n{TOOL_FILE}: the avatar-table markers are missing — "
                          "restore the '# == AVATAR TABLE' / '# == END AVATAR TABLE' comments")
-    table = collect_avatars()
-    rendered = "AVATARS: dict = " + json.dumps(table, indent=2, sort_keys=True)
+    keys = collect_avatar_keys()
+    rendered = "AVATAR_PATHS: list = " + json.dumps(keys, indent=2)
     head, tail = source[:start], source[end:]
     return head + AVATAR_START + "\n" + rendered + "\n" + tail
+
+
+def verify_avatar_urls(base_url: str = AVATAR_BASE_URL_DEFAULT) -> None:
+    """--verify-avatars: HEAD every avatar URL under `base_url` and fail if any
+    is not published on the default branch. No credentials are sent.
+
+    Every URL is counted: verified (2xx/3xx), missing (a definitive 404/410),
+    or unverifiable (a transport error, 429, 5xx — anything else). A green run
+    must mean "verified": missing URLs fail with the push-then-re-run fix, and
+    zero verified fails loudly instead of reporting green."""
+    keys = collect_avatar_keys()
+    verified = 0
+    missing: list[str] = []
+    unverifiable = 0
+    for key in keys:
+        url = base_url.rstrip("/") + "/" + urllib.parse.quote(key, safe="/")
+        try:
+            req = urllib.request.Request(url, method="HEAD")  # no Authorization header
+            with urllib.request.urlopen(req, timeout=15):
+                pass  # 2xx/3xx: published
+            verified += 1
+        except urllib.error.HTTPError as exc:
+            if exc.code in (404, 410):
+                missing.append(url)
+            else:
+                unverifiable += 1
+        except Exception:
+            # Transport error: cannot verify — never counted as published.
+            unverifiable += 1
+    total = len(keys)
+    print(f"verified {verified} of {total} avatar URLs "
+          f"({unverifiable} unverifiable: transport)")
+    if missing:
+        raise SystemExit("\nAvatars not published on the default branch — commit and "
+                         "push, then re-run install.py:\n"
+                         + "\n".join("  " + url for url in missing))
+    if total and not verified:
+        raise SystemExit("\nCould not reach any avatar URL — refusing to report green "
+                         "(check --avatar-base-url, the network, and that the images "
+                         "are pushed to the default branch).")
 
 
 def skill_description(files: list[dict]) -> str:
@@ -495,7 +542,8 @@ def _set_valves(api: Api, valve_jwt: str, created: bool) -> None:
     base_url points at the instance being installed to; jwt gets the installer's
     credential so the tool works immediately (an operator may replace it with a
     long-lived sk- key); dry_run starts true so a re-install cannot silently
-    start writing to model records.
+    start writing to model records; avatar_base_url is seeded with the published
+    repo's URL (a fork or mirror repoints it).
     """
     try:
         current = api.get_or_none(f"/api/v1/tools/id/{TOOL_ID}/valves", absent=(401, 404)) or {}
@@ -510,13 +558,15 @@ def _set_valves(api: Api, valve_jwt: str, created: bool) -> None:
         valves["dry_run"] = True
     if created:
         valves.setdefault("dry_run", True)
+    if "avatar_base_url" not in current:
+        valves["avatar_base_url"] = AVATAR_BASE_URL_DEFAULT
     if not valves:
         return
     try:
         api.post(f"/api/v1/tools/id/{TOOL_ID}/valves/update", {"valves": valves})
     except ApiError as exc:
-        print(f"  note:    could not set Valves ({exc.status}); set base_url / jwt / dry_run "
-              f"in Admin Panel -> Tools -> {TOOL_ID}")
+        print(f"  note:    could not set Valves ({exc.status}); set base_url / jwt / dry_run / "
+              f"avatar_base_url in Admin Panel -> Tools -> {TOOL_ID}")
 
 
 def upsert_skill(api: Api, files: list[dict], public: bool, dry: bool) -> str:
@@ -614,6 +664,12 @@ def parse_args(argv=None):
                     help="show what would change, change nothing")
     ap.add_argument("--uninstall", action="store_true",
                     help="delete the tool and the skill (model records are never touched)")
+    ap.add_argument("--verify-avatars", action="store_true",
+                    help="HEAD every avatar URL under --avatar-base-url and fail if any "
+                         "is not published on the default branch")
+    ap.add_argument("--avatar-base-url", default=AVATAR_BASE_URL_DEFAULT,
+                    help="base URL --verify-avatars checks under (default: the published "
+                         "repo's raw URL; repoint for a fork or mirror)")
     ap.add_argument("--skip-jwt-valve", action="store_true",
                     help="do not copy the installer credential into the tool's jwt Valve "
                          "(set it yourself in Admin Panel -> Tools)")
@@ -691,6 +747,8 @@ def main(argv=None) -> int:
     if not args.uninstall:
         files = skill_files()
         tool_content = build_tool_content()
+        if args.verify_avatars:
+            verify_avatar_urls(args.avatar_base_url)
     else:
         files, tool_content = [], ""
 
@@ -718,12 +776,16 @@ def main(argv=None) -> int:
 
     print(
         "\nDone. Next steps:\n"
-        "  1. Check the tool's Valves (Admin Panel -> Tools -> %s): base_url, jwt, dry_run.\n"
+        "  1. Check the tool's Valves (Admin Panel -> Tools -> %s): base_url, jwt, dry_run,\n"
+        "     avatar_base_url. probe_avatars stays at its tool default (true) — the\n"
+        "     installer does not set it.\n"
         "     dry_run=true reports changes; set it to false to apply them.\n"
         "  2. Invoke the `auto-model-metadata` skill in a chat (or run it from a harness\n"
         "     against the same API) to apply the library to your models.\n"
         "  3. To update the library: edit skill/models/<family>/metadata.json, add avatars,\n"
-        "     commit, re-run install.py, re-invoke the skill." % TOOL_ID
+        "     and PUSH them to the default branch — an unpushed image is a 404 URL. Check\n"
+        "     with `install.py --verify-avatars`, then re-run install.py and re-invoke\n"
+        "     the skill." % TOOL_ID
     )
     return 0
 

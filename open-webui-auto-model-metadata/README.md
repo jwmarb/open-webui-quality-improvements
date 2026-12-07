@@ -36,7 +36,7 @@ python install.py --base-url https://your-instance.com --token sk-your-admin-tok
 The installer will:
 1. Register the skill `auto-model-metadata` via `/api/v1/skills/create`
 2. Register the tool `model_metadata_tool` via `/api/v1/tools/create`
-3. Set the tool's Valves: `base_url`, `jwt` (admin-only), and `dry_run` (default: true)
+3. Set the tool's Valves: `base_url`, `jwt` (admin-only), `dry_run` (default: true), and `avatar_base_url` (defaults to the published repo's raw URL). `probe_avatars` is not installer-set — it stays at the tool's default (true)
 
 ### Configure credentials
 
@@ -88,7 +88,10 @@ To apply changes:
 
 1. Edit `skill/models/<family>/metadata.json` to add/modify entries
 2. Add avatar images to the family folder (PNG, JPEG, GIF, or WEBP — no SVG)
-3. Commit and push to git
+3. Commit and push to git — avatar images are served to the instance by URL from
+   `raw.githubusercontent.com`, so they must be pushed to the **default branch**; an
+   unpushed image 404s. `python install.py --verify-avatars` checks: it HEADs every
+   avatar URL and fails, listing any not published on the default branch
 4. Re-run `install.py` to update the skill bundle in Open WebUI
 5. Re-invoke the skill to apply the updates
 
@@ -120,12 +123,17 @@ Each family folder contains a `metadata.json`:
 
 1. Check if the model has a specific entry in `metadata.json` with an `avatar` path
 2. If `avatar` is `null` or the model isn't in metadata, use the family's `default.png`
-3. If no `default.png` exists in the family folder, skip the avatar update
+3. The tool fails closed on a path that is not published — the run reports `no avatar`
+   and applies name + description
 
 ## Limitations
 
 - Only updates existing model records — never creates new ones
 - Avatars must be PNG/JPEG/GIF/WEBP, never SVG (0.12.3 rejects SVG)
+- Avatars are external URLs: the operator's browser must be able to reach GitHub
+  (`raw.githubusercontent.com`), and the instance must run with
+  `ENABLE_PROFILE_IMAGE_URL_FORWARDING=true` (the env default) — with it off, Open WebUI
+  answers http avatar URLs with the default image, silently
 - No automatic fetching of avatars from the web during execution
 - No complex merge conflict resolution (agent asks user to choose)
 - No changes to model parameters, access grants, or capabilities
@@ -135,6 +143,10 @@ Each family folder contains a `metadata.json`:
 ### "Avatar was rejected" error
 
 Open WebUI 0.12.3 silently rejects invalid avatars (including SVG). Make sure your avatar files are PNG, JPEG, GIF, or WEBP format.
+
+Note that a 404 avatar URL *is* accepted and stored by the server — the model then shows a
+broken image rather than an error. That case is caught by `install.py --verify-avatars` or
+by the tool's `probe_avatars` Valve (default on), which HEADs each URL before writing.
 
 ### "JWT expired" error
 

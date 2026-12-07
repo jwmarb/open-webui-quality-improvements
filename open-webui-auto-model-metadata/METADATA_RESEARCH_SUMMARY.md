@@ -174,6 +174,7 @@ Each model includes:
 - All models use provider's default avatar
 - Google models with "gemini" in name use gemini.png
 - All avatars are PNG format (Open WebUI 0.12.3 compatible)
+- PNG avatars are published to the repo and referenced by URL
 
 ## Research Sources
 

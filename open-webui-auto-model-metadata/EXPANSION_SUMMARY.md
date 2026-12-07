@@ -13,7 +13,8 @@ Expanded the Auto Model Metadata extension from 4 model families to **41 model f
 
 ### After
 - **41 model families** (42 directories, including google with family-specific avatars)
-- **42 avatar files** (41 default.png + 1 google/gemini.png)
+- **42 avatar files** (41 default.png + 1 google/gemini.png) — in the repo, served by URL;
+  no longer uploaded in the skill bundle
 - **41 metadata.json files**
 
 ## Model Families Added
@@ -99,7 +100,7 @@ The test count increased from 111 to 333 tests because:
 ## File Statistics
 
 - **Tool body size**: 2,492,561 bytes (increased from ~133KB)
-- **Skill bundle**: 84 files (increased from 10 files)
+- **Skill bundle**: 84 files (increased from 10 files; predates the text-only bundle)
 - **Total lines of code**: ~2,500 lines (tool.py, install.py, tests)
 
 ## Usage
@@ -124,6 +125,8 @@ The expanded metadata library is ready to use. To apply it:
 ## Notes
 
 - All avatars were converted to PNG format (Open WebUI 0.12.3 rejects SVG)
+- Avatar images are published to the repo and referenced by URL, not uploaded in the
+  skill bundle
 - Provider names follow the folder key normalization rules (lowercase, special chars → hyphens)
 - Metadata for major providers includes researched descriptions
 - Placeholder metadata for remaining providers can be updated by users

@@ -79,7 +79,8 @@ Successfully integrated the top models from Artificial Analysis leaderboard into
 - **Total providers updated**: 22
 - **Total models added**: 38 new models from Artificial Analysis
 - **New providers with avatars**: 8 (Cohere, Celeris, IFM, Baidu, xAI, Moonshot, Beam, Tencent)
-- **Skill bundle size**: 100 files (increased from 84)
+- **Skill bundle size**: 100 files (increased from 84) — this count predates the text-only
+  bundle, which now holds only `SKILL.md` + the `models/*/metadata.json` files + `models/AVATAR_SOURCES.md`
 - **Tool body size**: 2,499,172 bytes (increased from 2,492,561)
 
 ## Test Results
@@ -107,6 +108,8 @@ Successfully integrated the top models from Artificial Analysis leaderboard into
 - All new providers have placeholder avatars
 - Can be replaced with actual provider logos
 - All avatars are PNG format (Open WebUI 0.12.3 compatible)
+- Avatars are published to the repo and referenced by URL; the PNG-only requirement
+  still applies
 
 ## Usage
 
